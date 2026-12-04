@@ -94,7 +94,7 @@ build_slice() (
         cd "$tinfo"
         "$src/ncurses/configure" --build="$host" --host="$arch-apple-darwin" \
             --with-build-cc="clang $build_flags" --with-termlib --with-ospeed=speed_t --disable-widec --disable-mixed-case \
-            --disable-database --with-fallbacks=xterm-256color,xterm,vt100 \
+            --disable-database --with-fallbacks=xterm-256color,xterm,vt100,screen.xterm-256color \
             --with-tic-path="$tic" --with-infocmp-path="$infocmp" \
             --without-shared --without-debug --without-ada --without-cxx --without-cxx-binding \
             --without-manpages --without-progs --without-tests --disable-db-install \
