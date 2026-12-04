@@ -55,7 +55,7 @@ This builds and checks arm64 iOS and arm64/x86_64 Simulator at deployment target
 
 ```sh
 xcrun --sdk iphonesimulator clang -target x86_64-apple-ios15.0-simulator -fobjc-arc -Wall -Wextra -Wno-unused-parameter -F .build/probe/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/socket-input.m -o .build/probe/socket-input
-for scenario in line context foreground delete forward-delete raw cancel nested-cancel resize repeat; do
+for scenario in line context foreground delete forward-delete raw cancel nested-cancel resize completion repeat; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/socket-input" "$PWD/.build/dash-xcframeworks/slices/Release-iphonesimulator/dash.framework/dash" "$scenario" || {
         printf 'Socket probe failed: %s\n' "$scenario" >&2
         exit 1
@@ -63,7 +63,7 @@ for scenario in line context foreground delete forward-delete raw cancel nested-
 done
 ```
 
-The `line` case checks UTF-8 input and Return; `context` checks the command-session environment. `foreground` checks reader EOF, `delete` keeps the idle shell alive after Ctrl-D, and `raw` checks exact control bytes. Both cancellation cases keep the reader's input writer open until cancellation completes. `resize` changes the session dimensions from 80×24 to 40×12 while input is pending, verifies event consumption and checks that the redraw emits column 29 before completing the line. `repeat` loads, runs and closes Dash eight times in one process. Every case requires the same shell to print `NEXT_OK` before exiting. An alarm bounds a run at twelve seconds. `forward-delete` checks that Ctrl-D removes the character after the cursor in Emacs mode.
+The `line` case checks UTF-8 input and Return; `context` checks the command-session environment. `foreground` checks reader EOF, `delete` keeps the idle shell alive after Ctrl-D, and `raw` checks exact control bytes. Both cancellation cases keep the reader's input writer open until cancellation completes. `resize` changes the session dimensions from 80×24 to 40×12 while input is pending, verifies event consumption and checks that the redraw emits column 29 before completing the line. `repeat` loads, runs and closes Dash eight times in one process. Every case requires the same shell to print `NEXT_OK` before exiting. An alarm bounds a run at twelve seconds. `forward-delete` checks that Ctrl-D removes the character after the cursor in Emacs mode. `completion` uses Tab to complete an escaped filename in the shell's working directory, then checks that two Tabs on 101 matches leave the pane ready for more input rather than reading from the host's stdin.
 
 The optional foreground-PID exchange callback works without socket opt-in. The other callbacks require `ASHELL_IOS_SOCKET_INPUT=1`. Embedding processes may export:
 

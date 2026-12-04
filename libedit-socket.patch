@@ -68,3 +68,13 @@
 +		re_refresh(el);
 +		terminal__flush(el);
 +	}
+--- a/src/filecomplete.c
++++ b/src/filecomplete.c
+@@ -776 +776,6 @@
+-		if (matches_num > query_items) {
++		if (matches_num > query_items && (el->el_flags & NO_TTY)) {
++			/* stdin belongs to the host, not to this socket editor. */
++			(void)fprintf(el->el_outfile,
++			    "%zu possibilities. Type more to narrow the list.\n", matches_num);
++			match_display = 0;
++		} else if (matches_num > query_items) {
