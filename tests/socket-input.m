@@ -149,6 +149,16 @@ static int runProbe(int argc, char **argv) {
         snprintf(markerPath, sizeof(markerPath), "%s/socket-cat", directory);
         FILE *marker = fopen(markerPath, "w");
         if (!marker || fclose(marker) || chmod(markerPath, 0755)) return 2;
+        if (!strcmp(scenario, "completion")) {
+            snprintf(markerPath, sizeof(markerPath), "%s/completion target.txt", directory);
+            FILE *target = fopen(markerPath, "w");
+            if (!target || fputs("file-content\n", target) == EOF || fclose(target)) return 2;
+            for (int i = 0; i < 101; ++i) {
+                snprintf(markerPath, sizeof(markerPath), "%s/many%03d", directory, i);
+                target = fopen(markerPath, "w");
+                if (!target || fclose(target)) return 2;
+            }
+        }
         setenv("PATH", directory, 1);
         setenv("PS1", "probe> ", 1);
         BOOL screen = !strcmp(scenario, "screen-terminal");
@@ -187,7 +197,22 @@ static int runProbe(int argc, char **argv) {
             passed = sendText(sockets[1], "printf 'UNICODE=é\\n'\r") && receiveUntil(sockets[1], "UNICODE=é\n");
         else if (passed && !strcmp(argv[2], "context"))
             passed = sendText(sockets[1], "printf 'CONTEXT=%s\\n' \"$SOCKET_CONTEXT\"\n") && receiveUntil(sockets[1], "CONTEXT=session-value\n");
-        else if (passed && !strcmp(argv[2], "foreground"))
+        else if (passed && !strcmp(argv[2], "completion")) {
+            char setup[PATH_MAX + 80];
+            snprintf(setup, sizeof(setup), "cd '%s' && printf 'CWD_READY\\n'\r", directory);
+            passed = sendText(sockets[1], setup) && receiveUntil(sockets[1], "\nCWD_READY\n") &&
+                sendText(sockets[1], "read value < completion\\ tar\t; printf 'VALUE=%s\\n' \"$value\"\r") &&
+                receiveUntil(sockets[1], "\nVALUE=file-content\n") &&
+                sendText(sockets[1], "printf 'MANY=%s\\n' many\t\t") &&
+                receiveUntil(sockets[1], "101 possibilities. Type more to narrow the list.\n") &&
+                sendText(sockets[1], "100\r") && receiveUntil(sockets[1], "\nMANY=many100\n");
+            snprintf(markerPath, sizeof(markerPath), "%s/completion target.txt", directory);
+            if (unlink(markerPath)) passed = NO;
+            for (int i = 0; i < 101; ++i) {
+                snprintf(markerPath, sizeof(markerPath), "%s/many%03d", directory, i);
+                if (unlink(markerPath)) passed = NO;
+            }
+        } else if (passed && !strcmp(argv[2], "foreground"))
             passed = sendText(sockets[1], "socket-cat\n") && receiveUntil(sockets[1], "CAT_PAYLOAD\n");
         else if (passed && !strcmp(argv[2], "forward-delete"))
             passed = sendText(sockets[1], "printf '%s\\n' abc\002\004\r") && receiveUntil(sockets[1], "\nab\n");

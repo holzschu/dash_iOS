@@ -215,6 +215,8 @@ histedit(void)
 						sh_error("cannot configure socket line reader");
 					if (el_set(el, EL_ADDFN, "socket-delete-next", "Delete character after cursor", socket_delete_next) != 0)
 						sh_error("cannot configure socket prompt Delete key");
+					if (el_set(el, EL_ADDFN, "socket-complete", "Complete a filename", _el_fn_complete) != 0)
+						sh_error("cannot configure socket prompt completion");
 				}
 #endif
 				if (hist)
@@ -240,10 +242,16 @@ bad:
 				el_set(el, EL_EDITOR, "vi");
 			else if (Eflag)
 				el_set(el, EL_EDITOR, "emacs");
+#if TARGET_OS_IPHONE
+			const char *socket_input = getenv("ASHELL_IOS_SOCKET_INPUT");
+			/* Install the default after editor selection, before user bindings. */
+			if (socket_input && !strcmp(socket_input, "1") &&
+			    el_set(el, EL_BIND, "^I", "socket-complete", NULL) != 0)
+				sh_error("cannot bind socket prompt completion");
+#endif
 			el_source(el, NULL);
 #if TARGET_OS_IPHONE
 			/* Editor selection and editrc can reset the keymap after el_init. */
-			const char *socket_input = getenv("ASHELL_IOS_SOCKET_INPUT");
 			if (socket_input && !strcmp(socket_input, "1")) {
 				if (el_set(el, EL_BIND, "^D", "socket-delete-next", NULL) != 0 ||
 				    el_set(el, EL_BIND, "-a", "^D", "socket-delete-next", NULL) != 0)
