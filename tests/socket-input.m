@@ -87,7 +87,7 @@ int socket_cat_main(int argc, char **argv) {
     return count < 0 ? 1 : 0;
 }
 
-static BOOL receiveUntil(int descriptor, const char *expected) {
+static BOOL receiveUntilWithout(int descriptor, const char *expected, const char *rejected) {
     char capture[32768] = {0};
     size_t used = 0;
     struct timespec start, now;
@@ -103,11 +103,19 @@ static BOOL receiveUntil(int descriptor, const char *expected) {
         if (count <= 0) return NO;
         used += count;
         capture[used] = 0;
+        if (rejected && strstr(capture, rejected)) {
+            dprintf(STDERR_FILENO, "Unexpected output: %s\n", capture);
+            return NO;
+        }
         if (strstr(capture, expected)) return YES;
         if (used == sizeof(capture) - 1) return NO;
     }
     dprintf(STDERR_FILENO, "Expected %s; received %zu bytes: %s\n", expected, used, capture);
     return NO;
+}
+
+static BOOL receiveUntil(int descriptor, const char *expected) {
+    return receiveUntilWithout(descriptor, expected, NULL);
 }
 
 static BOOL sendText(int descriptor, const char *text) {
@@ -153,13 +161,15 @@ static int runProbe(int argc, char **argv) {
         }
         setenv("PATH", directory, 1);
         setenv("PS1", "probe> ", 1);
-        setenv("TERM", "xterm-256color", 1);
+        BOOL screen = !strcmp(scenario, "screen-terminal");
+        setenv("TERM", screen ? "screen.xterm-256color" : "xterm-256color", 1);
         setenv("LC_ALL", "en_US.UTF-8", 1);
         setenv("ENV", "", 1);
         initializeEnvironment();
         ios_switchSession("socket-input-probe");
         ios_setenv("ASHELL_IOS_SOCKET_INPUT", "1", 1);
         ios_setenv("SOCKET_CONTEXT", "session-value", 1);
+        ios_setenv("TERM", screen ? "screen.xterm-256color" : "xterm-256color", 1);
         ios_setWindowSize(80, 24, "socket-input-probe");
         int sockets[2];
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) return 2;
@@ -181,7 +191,8 @@ static int runProbe(int argc, char **argv) {
         joinMainThread = false;
         pid_t root = ios_fork();
         ios_system(!strcmp(scenario, "forward-delete") || !strcmp(scenario, "resize") ? "dash -i -E" : "dash -i");
-        BOOL passed = receiveUntil(sockets[1], "probe> ");
+        BOOL passed = receiveUntilWithout(sockets[1], "probe> ",
+            screen ? "No entry for terminal type" : NULL);
         if (passed && !strcmp(argv[2], "line"))
             passed = sendText(sockets[1], "printf 'UNICODE=é\\n'\r") && receiveUntil(sockets[1], "UNICODE=é\n");
         else if (passed && !strcmp(argv[2], "context"))
@@ -207,6 +218,9 @@ static int runProbe(int argc, char **argv) {
             passed = sendText(sockets[1], "printf '%s\\n' abc\002\004\r") && receiveUntil(sockets[1], "\nab\n");
         else if (passed && !strcmp(argv[2], "delete"))
             passed = sendText(sockets[1], "\004printf 'DELETE_OK\\n'\n") && receiveUntil(sockets[1], "DELETE_OK\n");
+        else if (passed && screen)
+            passed = sendText(sockets[1], "printf 'TERM=%s\\n' \"$TERM\"\n") &&
+                receiveUntil(sockets[1], "\nTERM=screen.xterm-256color\n");
         else if (strcmp(argv[2], "raw") && strcmp(argv[2], "cancel") && strcmp(argv[2], "resize") && strcmp(argv[2], "nested-cancel")) passed = NO;
         if (passed && !strcmp(argv[2], "raw"))
             passed = sendText(sockets[1], "socket-cat\n") && receiveUntil(sockets[1], "RAW=\r\004\033[A\n");

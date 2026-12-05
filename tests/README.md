@@ -55,7 +55,7 @@ This builds and checks arm64 iOS and arm64/x86_64 Simulator at deployment target
 
 ```sh
 xcrun --sdk iphonesimulator clang -target x86_64-apple-ios15.0-simulator -fobjc-arc -Wall -Wextra -Wno-unused-parameter -F .build/probe/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/socket-input.m -o .build/probe/socket-input
-for scenario in line context foreground delete forward-delete raw cancel nested-cancel resize completion repeat; do
+for scenario in line context foreground delete forward-delete raw cancel nested-cancel resize screen-terminal repeat; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/socket-input" "$PWD/.build/dash-xcframeworks/slices/Release-iphonesimulator/dash.framework/dash" "$scenario" || {
         printf 'Socket probe failed: %s\n' "$scenario" >&2
         exit 1
