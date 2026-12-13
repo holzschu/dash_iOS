@@ -141,6 +141,21 @@ dotdot:
 docd:
 			if (!docd(p, flags))
 				goto out;
+#if TARGET_OS_IPHONE
+			/* A tmux worker may have a grant for Documents but not
+			 * its parent. Keep HOME intact for installed launchers. */
+			if ((errno == EACCES || errno == EPERM || errno == ENOENT) &&
+			    getenv("ASHELL_WORKER_PID") && getenv("TMUX_PANE")) {
+				const char *home = getenv("HOME");
+				if (home && *home == '/' && !strcmp(p, home)) {
+					char *docs = stalloc(strlen(home) + sizeof("/Documents"));
+					strcpy(docs, home);
+					strcat(docs, "/Documents");
+					if (!docd(docs, flags))
+						goto out;
+				}
+			}
+#endif
 			goto err;
 		}
 	}
