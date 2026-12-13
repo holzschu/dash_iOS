@@ -66,6 +66,7 @@
 #include "myhistedit.h"
 #endif
 #if TARGET_OS_IPHONE
+#include <sys/wait.h>
 #include "ios_error.h"
 #include <dlfcn.h>
 extern int ashell_register_owned_streams(FILE *, FILE *, FILE *, void **);
@@ -75,6 +76,10 @@ extern void ashell_unregister_owned_streams(void **);
 extern void	setpwd(const char *, int);
 #define EXPIPE 5 /* End only the inline producer after its pipe loses the reader. */
 static FILE *pipeline_stdout;
+static volatile struct pipeline_job {
+	int pid;
+	int previous;
+} *pipeline_job;
 
 static void
 wait_cancelled_command(void *argument)
@@ -85,15 +90,16 @@ wait_cancelled_command(void *argument)
 	pthread_setcancelstate(previous, NULL);
 }
 
-static void
+static int
 pipeline_waitpid(int pid)
 {
+	int status;
 	// A cancelled shell must join its child before closing borrowed pipe streams.
 	pthread_cleanup_push(wait_cancelled_command, &pid);
-	ios_waitpid(pid);
+	ios_full_waitpid(pid, &status, 0);
 	pthread_cleanup_pop(0);
+	return WEXITSTATUS(status);
 }
-#define ios_waitpid pipeline_waitpid
 #endif
 
 
@@ -315,7 +321,7 @@ socket_exec_command(char **argv, char **envp)
 		ios_execve(argv[0], argv, envp);
 	else
 		ios_execv(argv[0], argv);
-	ios_waitpid(pid);
+	pipeline_waitpid(pid);
 	socket_foreground_pid(previous);
 }
 #endif
@@ -714,6 +720,18 @@ finish_pipeline_producer(void *argument)
 	free(producer->commands);
 }
 
+/* A lookup or redirection failure leaves the pipe in ios_system's pending
+ * streams. Close it before another stage can inherit it or wait for EOF. */
+static void
+discard_pipeline_streams(void)
+{
+	struct pipeline_producer pending = { .previous_output = pipeline_stdout };
+	ios_activateChildStreams(&pending.input, &pending.output, &pending.error);
+	if (pending.input)
+		fclose(thread_stdin);
+	finish_pipeline_producer(&pending);
+}
+
 static void
 eval_pipeline_producer(struct nodelist **commands, int flags)
 {
@@ -883,8 +901,10 @@ evalpipe(union node *n, int flags)
 	// Keep the stream ordering, start commands in order, wait for the last one to end.
 	ios_IsMainThread(0);
 	int interactiveStatusBefore = ios_storeInteractive(); // store interactive status.
-	int pid = ios_fork();
-	int previous = socket_foreground_pid(pid);
+	volatile struct pipeline_job job = { .pid = -1 };
+	volatile struct pipeline_job *outer = pipeline_job;
+	volatile int last_status = -1;
+	pipeline_job = &job;
 	volatile int pending_write = -1;
 	volatile int evaluating_producer = 0;
 	struct jmploc frame;
@@ -898,33 +918,38 @@ evalpipe(union node *n, int flags)
 			pending_write = pip[1];
 			// Create stdin for the command:
 			ios_dup2(pip[0], STDIN_FILENO); // sets child_stdin
-			evaltree(lplist[j]->n, flags | EV_NOFORK); // starts command with child_stdin -> thread_stdin
+			int result = evaltree(lplist[j]->n, flags | EV_NOFORK);
+			if (j == pipelen - 1 && job.pid < 0)
+				last_status = result;
+			discard_pipeline_streams();
 			// Create stdout for the next command:
 			ios_dup2(pip[1], STDOUT_FILENO);
 			pending_write = -1;
 		}
 		evaluating_producer = 1;
 		eval_pipeline_producer(lplist, flags);
-		// Now wait for the last command at the end of the pipe to finish:
-		ios_waitpid(pid);
+		/* A later producer may already have overwritten the session status. */
+		status = job.pid >= 0 ? pipeline_waitpid(job.pid) : 0;
+		if (last_status >= 0)
+			status = last_status;
 	} else {
 		int saved_status = exitstatus;
 		int producer_error = evaluating_producer && exception == EXERROR;
-		struct pipeline_producer pending = { .previous_output = pipeline_stdout };
 		handler = saved_handler;
 		/* Publish EOF before waiting for a started native consumer. Restore the
 		 * pane's cancellation target and mode only after that consumer exits. */
-		ios_activateChildStreams(&pending.input, &pending.output, &pending.error);
-		if (pending.input)
-			fclose(thread_stdin);
-		finish_pipeline_producer(&pending);
+		discard_pipeline_streams();
 		if (pending_write >= 0)
 			close(pending_write);
-		if (ios_getThreadId(pid) != (pthread_t)-1)
-			ios_waitpid(pid);
-		/* Report the waited consumer status, matching the measured baseline. */
-		exitstatus = producer_error ? ios_getCommandStatus() : saved_status;
-		socket_foreground_pid(previous);
+		if (job.pid >= 0) {
+			int result = pipeline_waitpid(job.pid);
+			if (producer_error && last_status < 0)
+				saved_status = result;
+		}
+		exitstatus = saved_status;
+		pipeline_job = outer;
+		if (job.pid >= 0)
+			socket_foreground_pid(job.previous);
 		if (interactiveStatusBefore)
 			ios_startInteractive();
 		else
@@ -932,13 +957,14 @@ evalpipe(union node *n, int flags)
 		longjmp(saved_handler->loc, 1);
 	}
 	handler = saved_handler;
-	socket_foreground_pid(previous);
+	pipeline_job = outer;
+	if (job.pid >= 0)
+		socket_foreground_pid(job.previous);
 	// restore "interactive" status
 	if (interactiveStatusBefore) 
 		ios_startInteractive(); 
 	else
-		ios_stopInteractive(); 
-	status = ios_getCommandStatus();
+		ios_stopInteractive();
 #endif
 	return status;
 }
@@ -1316,6 +1342,12 @@ bail:
 			break;
 		} else {
 			char** localEnvironment = listvars(0,VUNSET,NULL);
+			/* ios_fork holds the PID lock until exec registers the command.
+			 * A missing reader must never reserve a PID. */
+			if (pipeline_job && pipeline_job->pid < 0) {
+				pipeline_job->pid = ios_fork();
+				pipeline_job->previous = socket_foreground_pid(pipeline_job->pid);
+			}
 			ios_execve(argv[0], argv, localEnvironment);
 			stunalloc(localEnvironment);
 			break;

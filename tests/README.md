@@ -26,10 +26,12 @@ Return to the repository root, copy the prerequisite's `Resources/commandDiction
 
 ```sh
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -isysroot "$simulator_sdk" -fobjc-arc -Wall -Wextra -Wno-unused-parameter -F .build/probe/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/pipelines.m -o .build/probe/pipelines
-for scenario in group early-reader heredoc subshell-next subshell-status wasm-producer-eof wasm-producer-fails wasm-consumer-skips pipeline-environment pipeline-error-unwind pipeline-error-next command-consumer unset-semantics unset-environment; do
+for scenario in group early-reader heredoc subshell-next subshell-status wasm-producer-eof wasm-producer-fails wasm-consumer-skips pipeline-environment pipeline-error-unwind pipeline-error-next pipeline-error-missing pipeline-error-middle command-consumer unset-semantics unset-environment; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/pipelines" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```
+
+`pipeline-error-missing` requires a diagnostic and status 127 from a missing reader, then runs another pipeline in the same shell. `pipeline-error-middle` requires the final reader to see EOF and return 1 even when the producer succeeds. Both check open descriptors and foreground restoration.
 
 The grouped producer, early-reader, heredoc and subshell cases check complete output, EOF handling and continuation after a subshell exits. Their expected results are `group: status=0 bytes=4`, `early-reader: status=0 bytes=2`, `heredoc: status=0 bytes=4`, `subshell-next: status=0 bytes=5`, and `subshell-status: status=7 bytes=0`, `wasm-producer-eof: status=0 bytes=5`, `wasm-producer-fails: status=0 bytes=7` and `wasm-consumer-skips: status=0 bytes=5`, each with `PASS`. The environment and unwind cases report `pipeline-environment: status=0 bytes=51` and `pipeline-error-unwind: status=1 bytes=0`, also with `PASS`. These checks do not qualify interactive libedit hooks or physical-device behavior.
 
