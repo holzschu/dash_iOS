@@ -946,6 +946,8 @@ evalpipe(union node *n, int flags)
 			if (producer_error && last_status < 0)
 				saved_status = result;
 		}
+		if (producer_error && last_status >= 0)
+			saved_status = last_status;
 		exitstatus = saved_status;
 		pipeline_job = outer;
 		if (job.pid >= 0)

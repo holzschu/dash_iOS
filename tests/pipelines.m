@@ -172,6 +172,10 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[2], "pipeline-error-missing")) {
             script = "envprobe | absent-consumer-1280; printf '%s\\n' \"$?\"; printf 'ok\\n' | first-line";
             expected = "127\nok\n";
+        } else if (!strcmp(argv[2], "pipeline-error-both")) {
+            script = "export 1bad=value | absent-consumer-1280";
+            expected = "";
+            expectedStatus = 127;
         } else if (!strcmp(argv[2], "pipeline-error-next")) {
             // Preserve the dash_iOS baseline list abort deliberately.
             script = "export 1bad=value | first-line; printf 'next\\n'";
