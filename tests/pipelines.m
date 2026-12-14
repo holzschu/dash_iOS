@@ -166,6 +166,16 @@ int main(int argc, char **argv) {
             expected = "private\nprivate\nouter\ninner\nouter\nouter\npipe\nouter\n";
         } else if (!strcmp(argv[2], "command-consumer")) {
             script = "printf 'x\\n' | command first-line"; expected = "x\n";
+        } else if (!strcmp(argv[2], "pipeline-error-middle")) {
+            script = "envprobe | absent-consumer-1280 | first-line; printf '%s\\n' \"$?\"";
+            expected = "1\n"; // first-line saw EOF
+        } else if (!strcmp(argv[2], "pipeline-error-missing")) {
+            script = "envprobe | absent-consumer-1280; printf '%s\\n' \"$?\"; printf 'ok\\n' | first-line";
+            expected = "127\nok\n";
+        } else if (!strcmp(argv[2], "pipeline-error-both")) {
+            script = "export 1bad=value | absent-consumer-1280";
+            expected = "";
+            expectedStatus = 127;
         } else if (!strcmp(argv[2], "pipeline-error-next")) {
             // Preserve the dash_iOS baseline list abort deliberately.
             script = "export 1bad=value | first-line; printf 'next\\n'";
@@ -221,6 +231,12 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[2], "command-consumer") || !strncmp(argv[2], "pipeline-error-", 15)) {
             dprintf(2,"pipeline descriptors before=%d after=%d %s\n",descriptorsBefore,descriptorsAfter,descriptorsBefore==descriptorsAfter?"PASS":"FAIL");
             passed=passed&&descriptorsBefore==descriptorsAfter;
+        }
+        if (!strcmp(argv[2], "pipeline-error-missing")) {
+            rewind(error);
+            char diagnostic[512] = {0};
+            fread(diagnostic, 1, sizeof(diagnostic) - 1, error);
+            passed = passed && strstr(diagnostic, "absent-consumer-1280: not found");
         }
         ios_setStreams(stdin, stdout, stderr);
         if (fclose(input) || fclose(output) || fclose(error)) return 1;
