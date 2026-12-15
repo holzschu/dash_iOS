@@ -33,7 +33,13 @@ mkdir -p "$inputs"
 fetch() {
     local url=$1 sha=$2 path="$inputs/$3"
     if [[ ! -f $path ]]; then
-        curl -fLsS --retry 3 "$url" -o "$path.part"
+        # GitHub-hosted runners sometimes time out connecting to ftp.gnu.org.
+        if [[ $url == https://ftp.gnu.org/gnu/* ]]; then
+            curl -fLsS --proto '=https' --connect-timeout 15 "$url" -o "$path.part" ||
+                curl -fLsS --proto '=https' --retry 3 "https://mirrors.kernel.org/gnu/${url#https://ftp.gnu.org/gnu/}" -o "$path.part"
+        else
+            curl -fLsS --retry 3 "$url" -o "$path.part"
+        fi
         printf '%s  %s\n' "$sha" "$path.part" | shasum -a 256 -c -
         mv "$path.part" "$path"
     fi
