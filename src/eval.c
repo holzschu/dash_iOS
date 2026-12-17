@@ -708,6 +708,7 @@ evalsubshell(union node *n, int flags)
 		status = exception == EXEXIT && savestatus >= 0 ? savestatus : exitstatus;
 	} else {
 		handler = &jmploc;
+		pushsubshellvars();
 		loopnest = 0;
 		status = redirectsafe(n->nredir.redirect, REDIR_PUSH);
 		if (!status)

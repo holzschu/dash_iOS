@@ -72,6 +72,9 @@
 struct localvar_list {
 	struct localvar_list *next;
 	struct localvar *lv;
+#if TARGET_OS_IPHONE
+	struct localvar *subshell;
+#endif
 };
 
 MKINIT __thread struct localvar_list *localvar_stack;
@@ -479,8 +482,13 @@ int
 localcmd(int argc, char **argv)
 {
 	char *name;
+	struct localvar_list *scope = localvar_stack;
 
-	if (!localvar_stack)
+#if TARGET_OS_IPHONE
+	while (scope && scope->subshell)
+		scope = scope->next;
+#endif
+	if (!scope)
 		sh_error("not in a function");
 
 	argv = argptr;
@@ -488,6 +496,14 @@ localcmd(int argc, char **argv)
 		mklocal(name, 0);
 	}
 	return 0;
+}
+
+static void
+savelocal(struct localvar *lvp, struct var *vp)
+{
+	lvp->text = vp->text;
+	lvp->flags = vp->flags;
+	vp->flags |= VSTRFIXED|VTEXTFIXED;
 }
 
 
@@ -524,9 +540,7 @@ void mklocal(char *name, int flags)
 				vp = setvar(name, NULL, VSTRFIXED | flags);
 			lvp->flags = VUNSET;
 		} else {
-			lvp->text = vp->text;
-			lvp->flags = vp->flags;
-			vp->flags |= VSTRFIXED|VTEXTFIXED;
+			savelocal(lvp, vp);
 			if (eq)
 				setvareq(name, flags);
 		}
@@ -537,9 +551,32 @@ void mklocal(char *name, int flags)
 	INTON;
 }
 
+#if TARGET_OS_IPHONE
+/* Existing bindings are pinned until their saved values are restored. */
+static void
+discard_subshell_vars(void)
+{
+	struct var **vpp, *vp;
+	int i;
+
+	for (i = 0; i < VTABSIZE; i++) {
+		vpp = &vartab[i];
+		while ((vp = *vpp) != NULL) {
+			if (vp->flags & VSTRFIXED) {
+				vpp = &vp->next;
+				continue;
+			}
+			*vpp = vp->next;
+			if (!(vp->flags & (VTEXTFIXED|VSTACK)))
+				ckfree(vp->text);
+			ckfree(vp);
+		}
+	}
+}
+#endif
 
 /*
- * Called after a function returns.
+ * Restore a local variable environment.
  * Interrupts must be off.
  */
 
@@ -549,15 +586,29 @@ poplocalvars(void)
 	struct localvar_list *ll;
 	struct localvar *lvp, *next;
 	struct var *vp;
+#if TARGET_OS_IPHONE
+	struct localvar *subshell;
+	int restoring_subshell = 0;
+#endif
 
 	INTOFF;
 	ll = localvar_stack;
 	localvar_stack = ll->next;
 
 	next = ll->lv;
+#if TARGET_OS_IPHONE
+	subshell = ll->subshell;
+#endif
 	ckfree(ll);
 
 	while ((lvp = next) != NULL) {
+#if TARGET_OS_IPHONE
+		/* Locals declared in a subshell of a function unwind first. */
+		if (lvp == subshell) {
+			discard_subshell_vars();
+			restoring_subshell = 1;
+		}
+#endif
 		next = lvp->next;
 		vp = lvp->vp;
 		TRACE(("poplocalvar %s\n", vp ? vp->text : "-"));
@@ -569,8 +620,15 @@ poplocalvars(void)
 			vp->flags &= ~(VSTRFIXED|VREADONLY);
 			unsetvar(vp->text);
 		} else {
-			if (vp->func)
-				(*vp->func)(strchrnul(lvp->text, '=') + 1);
+			int call = vp->func != NULL;
+
+#if TARGET_OS_IPHONE
+			if (restoring_subshell && vp->text == lvp->text)
+				call = 0;
+#endif
+			if (call)
+				(*vp->func)((lvp->flags & VUNSET) ? "" :
+					    strchrnul(lvp->text, '=') + 1);
 			if ((vp->flags & (VTEXTFIXED|VSTACK)) == 0)
 				ckfree(vp->text);
 			vp->flags = lvp->flags;
@@ -597,6 +655,9 @@ struct localvar_list *pushlocalvars(int push)
 	INTOFF;
 	ll = ckmalloc(sizeof(*ll));
 	ll->lv = NULL;
+#if TARGET_OS_IPHONE
+	ll->subshell = NULL;
+#endif
 	ll->next = top;
 	localvar_stack = ll;
 	INTON;
@@ -604,6 +665,29 @@ out:
 	return top;
 }
 
+#if TARGET_OS_IPHONE
+void
+pushsubshellvars(void)
+{
+	struct localvar *lvp;
+	struct var *vp;
+	int i;
+
+	INTOFF;
+	pushlocalvars(1);
+	for (i = 0; i < VTABSIZE; i++) {
+		for (vp = vartab[i]; vp; vp = vp->next) {
+			lvp = ckmalloc(sizeof(*lvp));
+			savelocal(lvp, vp);
+			lvp->vp = vp;
+			lvp->next = localvar_stack->lv;
+			localvar_stack->lv = lvp;
+		}
+	}
+	localvar_stack->subshell = localvar_stack->lv;
+	INTON;
+}
+#endif
 
 void unwindlocalvars(struct localvar_list *stop)
 {
