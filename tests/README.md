@@ -131,3 +131,16 @@ codesign --force --sign - .build/dash/src/dash
 codesign --force --sign - .build/probe/environment-reentry
 xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/environment-reentry" "$PWD/.build/dash/src/dash"
 ```
+
+# Libtool name-lister probe
+
+Run each case in a fresh Dash invocation. The host control uses stock macOS Dash, a nonexistent PATH for the missing-command case, and the system tr for the pipeline:
+
+```sh
+timeout -k 1s 5s env LC_ALL=C PATH=/nonexistent /bin/dash tests/libtool-nm-probe.sh nm
+timeout -k 1s 5s env LC_ALL=C PATH=/usr/bin:/bin /bin/dash tests/libtool-nm-probe.sh tr
+```
+
+Each case must print `BEGIN`, `RETURN`, and `PASS` on stdout, leave stderr empty, and exit 0. A missing `RETURN` after `BEGIN` at the deadline isolates the command substitution. A `RETURN` followed by a failure identifies a completed substitution with incorrect output or status.
+
+On Full, use the same script with `dash libtool-nm-probe.sh nm` and `dash libtool-nm-probe.sh tr` under the configure environment. Give each invocation its own deadline and retain stdout, stderr, and exit status or cancellation receipt. The `nm` mode requires `nm` to be absent in that environment. Start with `nm` because LibYAML 0.2.7 configure:7286 executes that capture on Darwin. The `tr` case is independent because configure:7334 executes it only for MinGW or Windows builds. If `nm` passes but configure still stops at 7233, add markers bracketing the 7286 capture and the next `rm`, heredoc, and compiler commands at 7373–7388 in a separate configure copy.
