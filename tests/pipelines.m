@@ -129,6 +129,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         const char *script, *expected;
+        char hereScript[640], hereExpected[544];
         int expectedStatus = 0;
         if (!strcmp(argv[2], "group")) {
             script = "{ printf 'one\\n'; printf 'two\\n'; } | first-line";
@@ -139,6 +140,13 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[2], "heredoc")) {
             script = "first-line <<EOF | first-line\none\ntwo\nEOF\n";
             expected = "one\n";
+        } else if (!strcmp(argv[2], "heredoc-512") || !strcmp(argv[2], "heredoc-513")) {
+            int width = !strcmp(argv[2], "heredoc-512") ? 511 : 512;
+            snprintf(hereScript, sizeof hereScript,
+                     "first-line <<EOF\n%0*d\nEOF\nfirst-line <<EOF\nnext\nEOF\n", width, 1);
+            snprintf(hereExpected, sizeof hereExpected, "%0*d\nnext\n", width, 1);
+            script = hereScript;
+            expected = hereExpected;
         } else if (!strcmp(argv[2], "subshell-next")) {
             script = "(exit 7); printf 'next\\n'";
             expected = "next\n";
@@ -225,7 +233,7 @@ int main(int argc, char **argv) {
         int descriptorsAfter = openDescriptors();
         ashell_unregister_owned_streams(&registration);
         rewind(output);
-        char actual[64] = {0};
+        char actual[sizeof hereExpected] = {0};
         size_t length = fread(actual, 1, sizeof(actual) - 1, output);
         BOOL passed = length == strlen(expected) && !strcmp(actual, expected) && status == expectedStatus && foregroundPID == 0;
         if (!strcmp(argv[2], "command-consumer") || !strncmp(argv[2], "pipeline-error-", 15)) {

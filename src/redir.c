@@ -430,6 +430,35 @@ openhere(union node *redir)
 	int pip[2];
 	size_t len = 0;
 
+	p = redir->nhere.doc->narg.text;
+	if (redir->type == NXHERE) {
+		expandarg(redir->nhere.doc, NULL, EXP_QUOTED);
+		p = stackblock();
+	}
+
+	len = strlen(p);
+#if TARGET_OS_IPHONE
+	/* ios_system fork reserves a PID without starting a pipe writer. */
+	if (len > PIPESIZE) {
+		FILE *file = tmpfile();
+		int fd, error;
+
+		if (!file)
+			sh_error("cannot create here document: %s", strerror(errno));
+		fd = fcntl(fileno(file), F_DUPFD_CLOEXEC, 10);
+		error = errno;
+		fclose(file);
+		if (fd < 0)
+			sh_error("cannot keep here document input private: %s", strerror(error));
+		if (xwrite(fd, p, len) || lseek(fd, 0, SEEK_SET) < 0) {
+			error = errno;
+			close(fd);
+			sh_error("cannot prepare here document: %s", strerror(error));
+		}
+		return fd;
+	}
+#endif
+
 	if (pipe(pip) < 0)
 		sh_error("Pipe call failed");
 #if TARGET_OS_IPHONE
@@ -442,13 +471,6 @@ openhere(union node *redir)
 	}
 #endif
 
-	p = redir->nhere.doc->narg.text;
-	if (redir->type == NXHERE) {
-		expandarg(redir->nhere.doc, NULL, EXP_QUOTED);
-		p = stackblock();
-	}
-
-	len = strlen(p);
 	if (len <= PIPESIZE) {
 		xwrite(pip[1], p, len);
 		goto out;
