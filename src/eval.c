@@ -240,6 +240,54 @@ evalstring(char *s, int flags)
  */
 static unsigned socket_background_input;
 
+struct exec_input {
+	FILE *previous;
+	FILE *stream;
+	void *registration;
+};
+
+static void
+restore_exec_input(void *argument)
+{
+	struct exec_input *input = argument;
+
+	thread_stdin = input->previous;
+	ashell_unregister_owned_streams(&input->registration);
+	fclose(input->stream);
+}
+
+/* Scope the exec input to one command. A temporary redirect can still
+ * replace it, and native children must finish before we close the stream.
+ */
+static int
+eval_exec_input(int (*evaluate)(union node *, int), union node *n, int flags,
+		FILE *stream)
+{
+	struct exec_input input = { .previous = thread_stdin, .stream = stream };
+	struct jmploc frame;
+	struct jmploc *saved_handler = handler;
+	int raised, status;
+	int error;
+
+	error = ashell_register_owned_streams(stream, stream, stream, &input.registration);
+	if (error) {
+		fclose(stream);
+		sh_error("cannot keep exec input open: %s", strerror(error));
+	}
+	pthread_cleanup_push(restore_exec_input, &input);
+	thread_stdin = stream;
+	raised = setjmp(frame.loc);
+	if (!raised) {
+		handler = &frame;
+		status = evaluate(n, flags);
+	}
+	handler = saved_handler;
+	pthread_cleanup_pop(1);
+	if (raised)
+		longjmp(saved_handler->loc, raised);
+	return status;
+}
+
 static int
 socket_eval_input(int (*evaluate)(union node *, int), union node *n, int flags)
 {
@@ -252,6 +300,13 @@ socket_eval_input(int (*evaluate)(union node *, int), union node *n, int flags)
 	void *lease = NULL;
 	unsigned background;
 	int error, raised, status;
+
+	if (n->type == NCMD && !(flags & EV_NOFORK)) {
+		FILE *stream = open_exec_stdin();
+
+		if (stream)
+			return eval_exec_input(evaluate, n, flags, stream);
+	}
 
 	if (!socket_input || strcmp(socket_input, "1"))
 		return evaluate(n, flags);
@@ -1139,6 +1194,7 @@ evalcommand(union node *cmd, int flags)
 	int spclbltin;
 	int cmd_flag;
 	int execcmd;
+	int redir_flags = REDIR_PUSH | REDIR_SAVEFD2;
 	int status;
 	char **nargv;
 	int vflags;
@@ -1236,11 +1292,13 @@ evalcommand(union node *cmd, int flags)
 	preverrout.fd = 2;
 #if TARGET_OS_IPHONE
 	preverrout.stream = thread_stdout;
+	if (execcmd && argc == 1)
+		redir_flags |= REDIR_EXEC_STDIN;
 	argv_0 = NULL;
 #endif
 	expredir(cmd->ncmd.redirect);
 	redir_stop = pushredir(cmd->ncmd.redirect);
-	status = redirectsafe(cmd->ncmd.redirect, REDIR_PUSH|REDIR_SAVEFD2);
+	status = redirectsafe(cmd->ncmd.redirect, redir_flags);
 
 	if (unlikely(status)) {
 bail:

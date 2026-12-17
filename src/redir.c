@@ -61,6 +61,9 @@
 
 
 #define EMPTY -2		/* marks an unused slot in redirtab */
+#if TARGET_OS_IPHONE
+#define INHERITED -3		/* no shell binding */
+#endif
 #define CLOSED -1		/* fd opened for redir needs to be closed */
 
 #ifndef PIPE_BUF
@@ -79,21 +82,27 @@ struct redirtab {
 
 MKINIT __thread struct redirtab *redirlist;
 
-/* Bit map of currently closed file descriptors. */
-#if !TARGET_OS_IPHONE
-static unsigned closed_redirs;
+#if TARGET_OS_IPHONE
+/* Slot 0 overrides inherited input after an exec without a command.
+ * Slots 3 through 9 hold only descriptors owned by this shell.
+ */
+static __thread int shell_fds[10] = { [0 ... 9] = INHERITED };
+#define REDIR_CLOEXEC O_CLOEXEC
 #else
-static __thread unsigned closed_redirs = 0;
+/* Bit map of currently closed file descriptors. */
+static unsigned closed_redirs;
+#define REDIR_CLOEXEC 0
 #endif
 
 STATIC int openredirect(union node *);
+STATIC int openhere(union node *);
+
+#if !TARGET_OS_IPHONE
 #ifdef notyet
 STATIC void dupredirect(union node *, int, char[10]);
 #else
 STATIC void dupredirect(union node *, int);
 #endif
-STATIC int openhere(union node *);
-
 
 static unsigned update_closed_redirs(int fd, int nfd)
 {
@@ -107,6 +116,60 @@ static unsigned update_closed_redirs(int fd, int nfd)
 
 	return val & bit;
 }
+#else
+static void
+replace_shell_fd(struct redirtab *save, int fd, int replacement)
+{
+	int previous = shell_fds[fd];
+
+	if (save && save->renamed[fd] == EMPTY)
+		save->renamed[fd] = previous;
+	else if (previous >= 0)
+		close(previous);
+	shell_fds[fd] = replacement;
+}
+
+static int
+copy_redir_fd(int source, int fd)
+{
+	int copy = fcntl(fd, F_DUPFD_CLOEXEC, 10);
+
+	if (copy < 0)
+		sh_error("%d: %s", source, strerror(errno));
+	return copy;
+}
+
+static int
+redirect_child_stream(int fd, int actual)
+{
+	int mode = fcntl(actual, F_GETFL);
+	int error;
+
+	if (mode < 0) {
+		error = errno;
+	} else if ((mode & O_ACCMODE) == (fd == 0 ? O_WRONLY : O_RDONLY)) {
+		/* ios_dup2 wraps the descriptor in an input or output FILE. */
+		error = EBADF;
+	} else {
+		/* ios_dup2 interprets low sources as logical standard streams. */
+		if (actual < 3) {
+			int copy = fcntl(actual, F_DUPFD_CLOEXEC, 10);
+
+			error = errno;
+			close(actual);
+			if (copy < 0)
+				sh_error("%d: %s", fd, strerror(error));
+			actual = copy;
+		}
+		if (ios_dup2(actual, fd) >= 0)
+			return actual;
+		error = errno;
+	}
+	close(actual);
+	sh_error("%d: %s", fd, strerror(error));
+	__builtin_unreachable();
+}
+#endif
 
 
 /*
@@ -120,6 +183,48 @@ static unsigned update_closed_redirs(int fd, int nfd)
 void
 redirect(union node *redir, int flags)
 {
+#if TARGET_OS_IPHONE
+	struct redirtab *save = flags & REDIR_PUSH ? redirlist : NULL;
+	union node *n;
+	int streams[3];
+
+	if (!redir)
+		return;
+	streams[0] = fileno(thread_stdin);
+	streams[1] = fileno(thread_stdout);
+	streams[2] = fileno(thread_stderr);
+	INTOFF;
+	for (n = redir; n; n = n->nfile.next) {
+		int fd = n->nfile.fd;
+		int owned = fd >= 3 || (fd == 0 && (flags & REDIR_EXEC_STDIN));
+		int source = openredirect(n);
+		int newfd = source;
+
+		if (n->type == NTOFD || n->type == NFROMFD) {
+			/* openredirect uses -2 to mark a self-duplication. */
+			if (source == -2)
+				source = fd;
+			if (source >= 0) {
+				int actual = source < 3 ? streams[source] : shell_fds[source];
+
+				if (actual < 0)
+					sh_error("%d: %s", source, strerror(EBADF));
+				if (source == fd)
+					continue;
+				newfd = copy_redir_fd(source, actual);
+			}
+		}
+
+		if (owned) {
+			replace_shell_fd(save, fd, newfd);
+		} else if (newfd >= 0) {
+			newfd = redirect_child_stream(fd, newfd);
+		}
+		if (fd < 3)
+			streams[fd] = newfd;
+	}
+	INTON;
+#else
 	union node *n;
 	struct redirtab *sv;
 	int i;
@@ -146,8 +251,7 @@ redirect(union node *redir, int flags)
 			continue;
 
 		fd = n->nfile.fd;
-		
-		// This block could cause the program to close stdout (fd = 1). 
+
 		if (sv) {
 			int closed;
 
@@ -185,6 +289,7 @@ redirect(union node *redir, int flags)
 #endif
 	if (flags & REDIR_SAVEFD2 && sv->renamed[2] >= 0)
 		preverrout.fd = sv->renamed[2];
+#endif
 }
 
 
@@ -198,12 +303,12 @@ openredirect(union node *redir)
 	switch (redir->nfile.type) {
 	case NFROM:
 		fname = redir->nfile.expfname;
-		if ((f = open64(fname, O_RDONLY)) < 0)
+		if ((f = open64(fname, O_RDONLY|REDIR_CLOEXEC)) < 0)
 			goto eopen;
 		break;
 	case NFROMTO:
 		fname = redir->nfile.expfname;
-		if ((f = open64(fname, O_RDWR|O_CREAT, 0666)) < 0)
+		if ((f = open64(fname, O_RDWR|O_CREAT|REDIR_CLOEXEC, 0666)) < 0)
 			goto ecreate;
 		break;
 	case NTO:
@@ -211,10 +316,10 @@ openredirect(union node *redir)
 		if (Cflag) {
 			fname = redir->nfile.expfname;
 			if (stat64(fname, &sb) < 0) {
-				if ((f = open64(fname, O_WRONLY|O_CREAT|O_EXCL, 0666)) < 0)
+				if ((f = open64(fname, O_WRONLY|O_CREAT|O_EXCL|REDIR_CLOEXEC, 0666)) < 0)
 					goto ecreate;
 			} else if (!S_ISREG(sb.st_mode)) {
-				if ((f = open64(fname, O_WRONLY, 0666)) < 0)
+				if ((f = open64(fname, O_WRONLY|REDIR_CLOEXEC, 0666)) < 0)
 					goto ecreate;
 				if (!fstat64(f, &sb) && S_ISREG(sb.st_mode)) {
 					close(f);
@@ -230,12 +335,12 @@ openredirect(union node *redir)
 		/* FALLTHROUGH */
 	case NCLOBBER:
 		fname = redir->nfile.expfname;
-		if ((f = open64(fname, O_WRONLY|O_CREAT|O_TRUNC, 0666)) < 0)
+		if ((f = open64(fname, O_WRONLY|O_CREAT|O_TRUNC|REDIR_CLOEXEC, 0666)) < 0)
 			goto ecreate;
 		break;
 	case NAPPEND:
 		fname = redir->nfile.expfname;
-		if ((f = open64(fname, O_WRONLY|O_CREAT|O_APPEND, 0666)) < 0)
+		if ((f = open64(fname, O_WRONLY|O_CREAT|O_APPEND|REDIR_CLOEXEC, 0666)) < 0)
 			goto ecreate;
 		break;
 	case NTOFD:
@@ -263,6 +368,7 @@ eopen:
 }
 
 
+#if !TARGET_OS_IPHONE
 STATIC void
 #ifdef notyet
 dupredirect(redir, f, memory)
@@ -284,21 +390,6 @@ dupredirect(redir, f)
 	if (redir->nfile.type == NTOFD || redir->nfile.type == NFROMFD) {
 		/* if not ">&-" */
 		if (f >= 0) {
-#if TARGET_OS_IPHONE
-			int owned = 0;
-			if (f == 0) f = fileno(thread_stdin);
-			else if (f == 1) f = fileno(thread_stdout);
-			else if (f == 2) f = fileno(thread_stderr);
-			if (fd <= 2 && f > 2) {
-				int g = fcntl(f, F_DUPFD_CLOEXEC, 10);
-				if (g < 0) {
-					err = errno;
-					goto err;
-				}
-				f = g;
-				owned = 1;
-			}
-#endif
 #ifdef notyet
 			if (memory[f])
 				memory[fd] = 1;
@@ -306,10 +397,6 @@ dupredirect(redir, f)
 #endif
 				if (dup2(f, fd) < 0) {
 					err = errno;
-#if TARGET_OS_IPHONE
-					if (owned)
-						close(f);
-#endif
 					goto err;
 				}
 			return;
@@ -318,10 +405,6 @@ dupredirect(redir, f)
 	} else if (dup2(f, fd) < 0)
 		err = errno;
 
-#if TARGET_OS_IPHONE
-	// We try to close as many fd as possible, but make sure "pkg" works
-	if (fd >= 3)  // don't close stdin/stdout/stderr
-#endif
 	close(f);
 	if (err < 0)
 		goto err;
@@ -332,6 +415,7 @@ err:
 	sh_error("%d: %s", f, strerror(err));
 }
 
+#endif
 
 /*
  * Handle here documents.  Normally we fork off a process to write the
@@ -348,6 +432,15 @@ openhere(union node *redir)
 
 	if (pipe(pip) < 0)
 		sh_error("Pipe call failed");
+#if TARGET_OS_IPHONE
+	if (fcntl(pip[0], F_SETFD, FD_CLOEXEC) < 0) {
+		int error = errno;
+
+		close(pip[0]);
+		close(pip[1]);
+		sh_error("cannot keep here document input private: %s", strerror(error));
+	}
+#endif
 
 	p = redir->nhere.doc->narg.text;
 	if (redir->type == NXHERE) {
@@ -393,6 +486,20 @@ popredir(int drop)
 	INTOFF;
 	rp = redirlist;
 	for (i = 0 ; i < 10 ; i++) {
+#if TARGET_OS_IPHONE
+		int saved = rp->renamed[i];
+
+		if (saved == EMPTY)
+			continue;
+		if (drop) {
+			if (saved >= 0)
+				close(saved);
+		} else {
+			if (shell_fds[i] >= 0)
+				close(shell_fds[i]);
+			shell_fds[i] = saved;
+		}
+#else
 		int closed;
 
 		if (rp->renamed[i] == EMPTY)
@@ -406,19 +513,80 @@ popredir(int drop)
 				close(i);
 			break;
 		default:
-#if !TARGET_OS_IPHONE
-			// This doesn't have an effect on iOS, and it breaks the next command if builtin (ls > 1; echo Hello)
 			if (!drop)
 				dup2(rp->renamed[i], i);
-#endif
 			close(rp->renamed[i]);
 			break;
 		}
+#endif
 	}
 	redirlist = rp->next;
 	ckfree(rp);
 	INTON;
 }
+
+#if TARGET_OS_IPHONE
+static int
+read_closed_stdin(void *cookie, char *buf, int size)
+{
+	(void)cookie;
+	(void)buf;
+	(void)size;
+	errno = EBADF;
+	return -1;
+}
+
+FILE *
+open_exec_stdin(void)
+{
+	int fd = shell_fds[0];
+	FILE *stream;
+
+	if (fd == INHERITED)
+		return NULL;
+	if (fd == CLOSED) {
+		stream = funopen(NULL, read_closed_stdin, NULL, NULL, NULL);
+	} else {
+		int mode = fcntl(fd, F_GETFL);
+		int copy;
+
+		if (mode < 0)
+			sh_error("0: %s", strerror(errno));
+		copy = copy_redir_fd(0, fd);
+		stream = fdopen(copy, (mode & O_ACCMODE) == O_WRONLY ? "w" : "r");
+		if (!stream) {
+			int error = errno;
+
+			close(copy);
+			errno = error;
+		}
+	}
+	if (!stream)
+		sh_error("0: %s", strerror(errno));
+	return stream;
+}
+
+void
+close_shell_redirs(void *unused)
+{
+	struct redirtab *frame;
+	int i;
+
+	(void)unused;
+	while ((frame = redirlist)) {
+		for (i = 0; i < 10; i++)
+			if (frame->renamed[i] >= 0)
+				close(frame->renamed[i]);
+		redirlist = frame->next;
+		ckfree(frame);
+	}
+	for (i = 0; i < 10; i++) {
+		if (shell_fds[i] >= 0)
+			close(shell_fds[i]);
+		shell_fds[i] = INHERITED;
+	}
+}
+#endif
 
 /*
  * Undo all redirections.  Called on error or interrupt.

@@ -41,6 +41,13 @@
 #endif
 #define REDIR_SAVEFD2 03	/* set preverrout */
 
+#if TARGET_OS_IPHONE
+#include <stdio.h>
+#define REDIR_EXEC_STDIN 04	/* retain stdin for exec without a command */
+FILE *open_exec_stdin(void);
+void close_shell_redirs(void *);
+#endif
+
 struct redirtab;
 union node;
 void redirect(union node *, int);

@@ -104,10 +104,12 @@ The iOS login marker must be exported through Dash's variable table so a child i
 
 `stderr-dup` writes through `>&2` and checks exact caller stderr and empty stdout. Without the thread-local source mapping, the output goes to process stderr and builtin cleanup closes that process descriptor.
 
+`script-fd` holds an unrelated host file at descriptor 7 and runs a script containing `exec 7<&0 </dev/null`. It checks that stdin reaches EOF, nested redirections restore the logical descriptor, and `exec <&7 7<&-` restores the caller input and closes the logical alias. It also checks the host file contents and open descriptor count. A read from the closed alias must report a redirection error.
+
 Build as for `pipelines.m`, replacing the source and executable name with `input-lifetime.m` and `input-lifetime`. Run each case in a fresh process:
 
 ```sh
-for scenario in borrowed script stdout-alias stderr-dup; do
+for scenario in borrowed script stdout-alias stderr-dup script-fd; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/input-lifetime" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```
