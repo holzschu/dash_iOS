@@ -61,6 +61,7 @@
 #include "show.h"
 #include "cd.h"
 #if TARGET_OS_IPHONE
+#include <fcntl.h>
 #include "ios_error.h"
 #endif
 
@@ -74,6 +75,50 @@ STATIC int cdopt(void);
 
 STATIC char *curdir = nullstr;		/* current working directory */
 STATIC char *physdir = nullstr;		/* physical working directory */
+
+#if TARGET_OS_IPHONE
+/* Inline shell contexts share the process cwd. Pin it only on the first cd. */
+static struct dirscope {
+	struct dirscope *prev;
+	char *logical;
+	int fd;
+} *dirscope;
+
+void
+pushdir(void)
+{
+	struct dirscope *scope = stalloc(sizeof *scope);
+
+	scope->prev = dirscope;
+	scope->fd = -1;
+	dirscope = scope;
+}
+
+int
+popdir(void)
+{
+	struct dirscope *scope = dirscope;
+	int err;
+
+	dirscope = scope->prev;
+	if (scope->fd < 0)
+		return 0;
+	err = fchdir(scope->fd);
+	close(scope->fd);
+	if (err) {
+		ckfree(scope->logical);
+		return err;
+	}
+	if (physdir != nullstr && physdir != curdir)
+		ckfree(physdir);
+	if (curdir != nullstr)
+		ckfree(curdir);
+	curdir = scope->logical;
+	physdir = nullstr;
+	hashcd();
+	return 0;
+}
+#endif
 
 STATIC int
 cdopt()
@@ -193,6 +238,17 @@ docd(const char *dest, int flags)
 		if (dir)
 			dest = dir;
 	}
+#if TARGET_OS_IPHONE
+	if (dirscope && dirscope->fd < 0) {
+		int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (fd < 0) {
+			err = -1;
+			goto out;
+		}
+		dirscope->fd = fd;
+		dirscope->logical = savestr(curdir);
+	}
+#endif
 	err = chdir(dest);
 	if (err)
 		goto out;

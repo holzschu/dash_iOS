@@ -73,7 +73,7 @@ extern int ashell_register_owned_streams(FILE *, FILE *, FILE *, void **);
 extern void ashell_unregister_owned_streams(void **);
 #define EV_NOFORK 4 /* don't wait after starting a command -- required for pipes */
 #include <fcntl.h>
-extern void	setpwd(const char *, int);
+#include "cd.h"
 #define EXPIPE 5 /* End only the inline producer after its pipe loses the reader. */
 static FILE *pipeline_stdout;
 static volatile struct pipeline_job {
@@ -704,6 +704,7 @@ evalsubshell(union node *n, int flags)
 	params[saveparam.nparam] = NULL;
 	shellparam.malloc = 0;
 	shellparam.p = params;
+	pushdir();
 	if ((e = setjmp(jmploc.loc))) {
 		status = exception == EXEXIT && savestatus >= 0 ? savestatus : exitstatus;
 	} else {
@@ -720,12 +721,15 @@ evalsubshell(union node *n, int flags)
 	unwindlocalvars(localvar_stop);
 	freeparam(&shellparam);
 	shellparam = saveparam;
+	int direrr = popdir();
 	popstackmark(&smark);
 	savestatus = savesavestatus;
 	evalskip = saveevalskip;
 	loopnest = saveloopnest;
 	handler = savehandler;
 	RESTOREINT(saveint);
+	if (direrr)
+		sh_error("cannot restore subshell directory");
 	if (e && exception != EXEXIT && exception != EXEND)
 		longjmp(handler->loc, 1);
 	return status;
@@ -1096,10 +1100,15 @@ evalbackcmd(union node *n, struct backcmd *result)
 		close(pip[0]);
 		sh_error("Cannot register command substitution output");
 	}
+	struct localvar_list *localvar_stop = pushlocalvars(0);
+	pushdir();
 	thread_stdout = capture;
 	raised = setjmp(jmploc.loc);
 	if (!raised) {
 		handler = &jmploc;
+		pushlocalvars(1);
+		mklocal("PWD", 0);
+		mklocal("OLDPWD", 0);
 		ifsfree();
 		evaltree(n, 0);
 		flushall();
@@ -1108,6 +1117,11 @@ evalbackcmd(union node *n, struct backcmd *result)
 	handler = savehandler;
 	ashell_unregister_owned_streams(&registration);
 	fclose(capture);
+	unwindlocalvars(localvar_stop);
+	if (popdir()) {
+		close(pip[0]);
+		sh_error("cannot restore command substitution directory");
+	}
 	if (raised) {
 		close(pip[0]);
 		longjmp(handler->loc, 1);
