@@ -309,20 +309,20 @@ socket_foreground_pid(int pid)
 	return exchange ? exchange(pid) : 0;
 }
 
-static void
+static int
 socket_exec_command(char **argv, char **envp)
 {
 	int pid = ios_fork();
 	const char *name = strrchr(argv[0], '/');
 	int previous;
+	int status;
+
 	name = name ? name + 1 : argv[0];
 	previous = socket_foreground_pid(!strcmp(name, "dash") || !strcmp(name, "sh") ? -pid : pid);
-	if (envp)
-		ios_execve(argv[0], argv, envp);
-	else
-		ios_execv(argv[0], argv);
-	pipeline_waitpid(pid);
+	ios_execve(argv[0], argv, envp);
+	status = pipeline_waitpid(pid);
 	socket_foreground_pid(previous);
+	return status;
 }
 #endif
 
@@ -1652,17 +1652,21 @@ int
 execcmd(int argc, char **argv)
 {
 	if (argc > 1) {
+#if TARGET_OS_IPHONE
+		int interactiveStatusBefore = ios_storeInteractive();
+		int status = socket_exec_command(argv + 1, environment());
+
+		if (interactiveStatusBefore)
+			ios_startInteractive();
+		else
+			ios_stopInteractive();
+		/* End this shell with the status of the dispatched command. */
+		exitstatus = status;
+		exraise(EXEND);
+#else
 		iflag = 0;		/* exit on error */
 		mflag = 0;
 		optschanged();
-#if TARGET_OS_IPHONE
-		int interactiveStatusBefore = ios_storeInteractive();
-		socket_exec_command(argv + 1, NULL);
-		if (interactiveStatusBefore) 
-			ios_startInteractive(); 
-		else
-			ios_stopInteractive(); 
-#else 		
 		shellexec(argv + 1, pathval(), 0);
 #endif
 	}
