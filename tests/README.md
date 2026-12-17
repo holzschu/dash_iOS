@@ -110,10 +110,12 @@ The iOS login marker must be exported through Dash's variable table so a child i
 
 `compound-redir` checks the exact files from a redirected group and its nested group, including output from an external pipeline stage. It also checks a false group status, a partially applied redirection that fails, and an exit from a redirected group inside a subshell. The caller streams and descriptor count must survive. The fixture registers a first-line reader as `head` so the pipeline uses ordinary ios_system dispatch without requiring the app's command frameworks.
 
+`compound-heredoc-substitution` checks that an append redirect and its `2>&1` duplicate survive a pipeline and a second substitution in a later heredoc. It compares the complete appended file byte for byte, checks the next commands' caller streams, and requires an unchanged descriptor count. The harness uses the same `head` fixture and a five-second alarm.
+
 Build as for `pipelines.m`, replacing the source and executable name with `input-lifetime.m` and `input-lifetime`. Run each case in a fresh process:
 
 ```sh
-for scenario in borrowed script stdout-alias stderr-dup script-fd missing-redir compound-redir; do
+for scenario in borrowed script stdout-alias stderr-dup script-fd missing-redir compound-redir compound-heredoc-substitution; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/input-lifetime" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```

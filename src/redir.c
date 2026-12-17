@@ -56,6 +56,7 @@
 #include "memalloc.h"
 #include "error.h"
 #if TARGET_OS_IPHONE
+#include <pthread.h>
 #include "ios_error.h"
 #endif
 
@@ -140,7 +141,7 @@ copy_redir_fd(int source, int fd)
 }
 
 static int
-redirect_child_stream(int fd, int actual)
+prepare_child_fd(int fd, int actual)
 {
 	int mode = fcntl(actual, F_GETFL);
 	int error;
@@ -161,13 +162,25 @@ redirect_child_stream(int fd, int actual)
 				sh_error("%d: %s", fd, strerror(error));
 			actual = copy;
 		}
-		if (ios_dup2(actual, fd) >= 0)
-			return actual;
-		error = errno;
+		return actual;
 	}
 	close(actual);
 	sh_error("%d: %s", fd, strerror(error));
 	__builtin_unreachable();
+}
+
+struct pending_redirs {
+	volatile int fd[3];
+};
+
+static void
+close_pending_redirs(void *argument)
+{
+	struct pending_redirs *pending = argument;
+
+	for (int fd = 0; fd < 3; fd++)
+		if (pending->fd[fd] >= 0)
+			close(pending->fd[fd]);
 }
 #endif
 
@@ -185,8 +198,11 @@ redirect(union node *redir, int flags)
 {
 #if TARGET_OS_IPHONE
 	struct redirtab *save = flags & REDIR_PUSH ? redirlist : NULL;
-	union node *n;
+	struct pending_redirs pending = { .fd = { CLOSED, CLOSED, CLOSED } };
+	struct jmploc frame;
+	struct jmploc *saved_handler = handler;
 	int streams[3];
+	int raised;
 
 	if (!redir)
 		return;
@@ -194,7 +210,14 @@ redirect(union node *redir, int flags)
 	streams[1] = fileno(thread_stdout);
 	streams[2] = fileno(thread_stderr);
 	INTOFF;
-	for (n = redir; n; n = n->nfile.next) {
+	/* An expanded heredoc can dispatch commands while opening its input.
+	 * Keep earlier redirects out of ios_system's next-command streams. */
+	pthread_cleanup_push(close_pending_redirs, &pending);
+	raised = setjmp(frame.loc);
+	if (raised)
+		goto done;
+	handler = &frame;
+	for (union node *n = redir; n; n = n->nfile.next) {
 		int fd = n->nfile.fd;
 		int owned = fd >= 3 || (fd == 0 && (flags & REDIR_EXEC_STDIN));
 		int source = openredirect(n);
@@ -217,12 +240,28 @@ redirect(union node *redir, int flags)
 
 		if (owned) {
 			replace_shell_fd(save, fd, newfd);
-		} else if (newfd >= 0) {
-			newfd = redirect_child_stream(fd, newfd);
+		} else {
+			if (newfd >= 0)
+				newfd = prepare_child_fd(fd, newfd);
+			if (pending.fd[fd] >= 0)
+				close(pending.fd[fd]);
+			pending.fd[fd] = newfd;
 		}
 		if (fd < 3)
 			streams[fd] = newfd;
 	}
+	for (int fd = 0; fd < 3; fd++) {
+		if (pending.fd[fd] < 0)
+			continue;
+		if (ios_dup2(pending.fd[fd], fd) < 0)
+			sh_error("%d: %s", fd, strerror(errno));
+		pending.fd[fd] = CLOSED;
+	}
+done:
+	handler = saved_handler;
+	pthread_cleanup_pop(1);
+	if (raised)
+		longjmp(saved_handler->loc, raised);
 	INTON;
 #else
 	union node *n;
