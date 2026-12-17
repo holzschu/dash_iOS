@@ -108,10 +108,12 @@ The iOS login marker must be exported through Dash's variable table so a child i
 
 `missing-redir` captures the diagnostic from a missing command in backquotes and in an assignment, checks status 127 for the assignment and a directly redirected invocation, then reads caller stdin and writes to caller stdout and stderr. It also checks the open descriptor count after Dash exits. The alarm bounds the capture if a duplicate writer prevents EOF.
 
+`compound-redir` checks the exact files from a redirected group and its nested group, including output from an external pipeline stage. It also checks a false group status, a partially applied redirection that fails, and an exit from a redirected group inside a subshell. The caller streams and descriptor count must survive. The fixture registers a first-line reader as `head` so the pipeline uses ordinary ios_system dispatch without requiring the app's command frameworks.
+
 Build as for `pipelines.m`, replacing the source and executable name with `input-lifetime.m` and `input-lifetime`. Run each case in a fresh process:
 
 ```sh
-for scenario in borrowed script stdout-alias stderr-dup script-fd missing-redir; do
+for scenario in borrowed script stdout-alias stderr-dup script-fd missing-redir compound-redir; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/input-lifetime" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```

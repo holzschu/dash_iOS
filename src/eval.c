@@ -242,6 +242,7 @@ evalstring(char *s, int flags)
  * dylib in dyld and break the stock unload/reset between invocations.
  */
 static unsigned socket_background_input;
+static int compound_redirects_input;
 
 struct exec_input {
 	FILE *previous;
@@ -311,7 +312,7 @@ socket_eval_input(int (*evaluate)(union node *, int), union node *n, int flags)
 			return eval_exec_input(evaluate, n, flags, stream);
 	}
 
-	if (!socket_input || strcmp(socket_input, "1"))
+	if (compound_redirects_input || !socket_input || strcmp(socket_input, "1"))
 		return evaluate(n, flags);
 	begin = dlsym(RTLD_DEFAULT, "ashell_pane_begin_foreground_input");
 	finish = dlsym(RTLD_DEFAULT, "ashell_pane_end_foreground_input");
@@ -382,6 +383,71 @@ socket_exec_command(char **argv, char **envp)
 	socket_foreground_pid(previous);
 	return status;
 }
+
+struct compound_redirection {
+	FILE *input, *output, *error;
+	FILE *borrowed_stdin, *borrowed_stdout, *borrowed_stderr;
+	void *registration;
+	int activated;
+	int previous_input_redirect;
+};
+
+static void
+finish_compound_redirection(void *argument)
+{
+	struct compound_redirection *redirect = argument;
+
+	/* Setup may have staged one stream before a later redirect failed. */
+	if (!redirect->activated)
+		ios_activateChildStreams(&redirect->input, &redirect->output, &redirect->error);
+	ashell_unregister_owned_streams(&redirect->registration);
+	restore_command_streams(redirect->input, redirect->output, redirect->error,
+				redirect->borrowed_stdin, redirect->borrowed_stdout, redirect->borrowed_stderr);
+	compound_redirects_input = redirect->previous_input_redirect;
+}
+
+static int
+eval_compound_redirection(union node *n, int flags, struct compound_redirection *redirect)
+{
+	struct jmploc frame;
+	struct jmploc *saved_handler = handler;
+	struct redirtab *redir_stop = pushredir(n->nredir.redirect);
+	int raised, status = 0, saveint;
+
+	redirect->borrowed_stdin = thread_stdin;
+	redirect->borrowed_stdout = thread_stdout;
+	redirect->borrowed_stderr = thread_stderr;
+	redirect->previous_input_redirect = compound_redirects_input;
+	SAVEINT(saveint);
+	pthread_cleanup_push(finish_compound_redirection, redirect);
+	raised = setjmp(frame.loc);
+	if (!raised) {
+		handler = &frame;
+		status = redirectsafe(n->nredir.redirect, REDIR_PUSH);
+		if (!status) {
+			/* The whole group owns the streams; native children borrow them. */
+			ios_activateChildStreams(&redirect->input, &redirect->output, &redirect->error);
+			redirect->activated = 1;
+			if (redirect->input)
+				compound_redirects_input = 1;
+			if (redirect->input || redirect->output || redirect->error) {
+				int error = ashell_register_owned_streams(thread_stdin, thread_stdout,
+									thread_stderr, &redirect->registration);
+				if (error)
+					sh_error("cannot keep compound redirections open: %s", strerror(error));
+			}
+			status = evaltree(n->nredir.n, flags & EV_TESTED);
+		}
+	}
+	INTOFF;
+	unwindredir(redir_stop);
+	handler = saved_handler;
+	pthread_cleanup_pop(1);
+	RESTOREINT(saveint);
+	if (raised)
+		longjmp(saved_handler->loc, raised);
+	return status;
+}
 #endif
 
 /*
@@ -437,11 +503,15 @@ evaltree(union node *n, int flags)
 		if (funcline)
 			lineno -= funcline - 1;
 		expredir(n->nredir.redirect);
+#if TARGET_OS_IPHONE
+		status = eval_compound_redirection(n, flags, &(struct compound_redirection){0});
+#else
 		pushredir(n->nredir.redirect);
 		status = redirectsafe(n->nredir.redirect, REDIR_PUSH) ?:
 			 evaltree(n->nredir.n, flags & EV_TESTED);
 		if (n->nredir.redirect)
 			popredir(0);
+#endif
 		goto setstatus;
 	case NCMD:
 		evalfn = evalcommand;
@@ -474,9 +544,6 @@ checkexit:
 #if NOR + 1 != NSEMI
 #error NOR + 1 != NSEMI
 #endif
-		// TODO for iOS: when multiple commands are grouped together, only the first one is redirected
-		// This is where we should act to change that. It's not easy, though.
-		// Activating child_stream is not enough because something closes child_streams.
 		isor = n->type - NAND;
 		status = evaltree(n->nbinary.ch1,
 				  (flags | ((isor >> 1) - 1)) & EV_TESTED);

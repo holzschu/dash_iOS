@@ -9,6 +9,11 @@
 static int (*shellMain)(int, char **);
 int input_shell_main(int argc, char **argv) { return shellMain(argc, argv); }
 
+int input_first_line_main(int argc, char **argv) {
+    char line[64];
+    return !fgets(line, sizeof line, thread_stdin) || fputs(line, thread_stdout) == EOF;
+}
+
 static int descriptorCount(void) {
     int count = 0;
     for (int fd = 0; fd < getdtablesize(); ++fd)
@@ -32,7 +37,8 @@ int main(int argc, char **argv) {
         alarm(5);
         void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
         if (!library || !(shellMain = dlsym(library, "main"))) return 2;
-        BOOL scriptMode = redirMode || !strcmp(argv[2], "script");
+        BOOL groupMode = !strcmp(argv[2], "compound-redir");
+        BOOL scriptMode = redirMode || groupMode || !strcmp(argv[2], "script");
         BOOL aliasMode = !strcmp(argv[2], "stdout-alias");
         BOOL stderrMode = !strcmp(argv[2], "stderr-dup");
         BOOL missingMode = !strcmp(argv[2], "missing-redir");
@@ -57,6 +63,27 @@ int main(int argc, char **argv) {
              "read -r value || exit 7\n"
              "printf 'INPUT=%s\\n' \"$value\"\n"
              "printf 'stderr restored\\n' >&2";
+        if (groupMode) script =
+            @"group=$0.group\n"
+             "nested=$0.nested\n"
+             "{\n"
+             "  read -r value && printf 'outer:%s\\n' \"$value\" &&\n"
+             "  { printf 'inner\\n'; printf 'inner stderr\\n' >&2; } >\"$nested\" 2>&1 &&\n"
+             "  printf 'pipeline\\n' | head -n 1 &&\n"
+             "  printf 'last\\n'\n"
+             "} >\"$group\" 2>&1 <<'GROUP'\n"
+             "local-input\n"
+             "GROUP\n"
+             "[ \"$?\" -eq 0 ] || exit 3\n"
+             "if { false && printf 'unexpected\\n'; } >>\"$group\"; then exit 4; fi\n"
+             "{\n"
+             "  if { printf 'unexpected\\n'; } >>\"$group\" 2>\"$group/missing\"; then exit 5; fi\n"
+             "} 2>/dev/null\n"
+             "( { printf 'before exit\\n'; exit 7; } >>\"$group\" )\n"
+             "[ \"$?\" -eq 7 ] || exit 6\n"
+             "read -r value || exit 7\n"
+             "printf 'INPUT=%s\\n' \"$value\"\n"
+             "printf 'stderr restored\\n' >&2\n";
         if (redirMode) script =
             @"exec 7<&0 </dev/null\n"
              "if read -r value; then exit 3; fi\n"
@@ -90,6 +117,7 @@ int main(int argc, char **argv) {
         if (ashell_register_owned_streams(input, output, error, &registration)) return 2;
         ios_setStreams(input, output, error);
         replaceCommand(@"dash", @"input_shell_main", false);
+        if (groupMode) replaceCommand(@"head", @"input_first_line_main", false);
         NSString *command = scriptMode ? [NSString stringWithFormat:@"dash '%@'", path] : [NSString stringWithFormat:@"dash -c '%@'", [script stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
         int before = descriptorCount();
         joinMainThread = false;
@@ -107,13 +135,25 @@ int main(int argc, char **argv) {
         size_t bytes = fread(actual, 1, sizeof actual - 1, actualStream);
         char diagnostic[64] = {0};
         size_t diagnosticBytes = fread(diagnostic, 1, sizeof diagnostic - 1, unusedStream);
-        BOOL diagnosticMatches = missingMode ?
+        BOOL diagnosticMatches = (missingMode || groupMode) ?
             diagnosticBytes == sizeof "stderr restored\n" - 1 && !strcmp(diagnostic, "stderr restored\n") :
             (redirMode ? diagnosticBytes != 0 : diagnosticBytes == 0);
         BOOL passed = status == 0 && bytes == 19 && !strcmp(actual, "INPUT=caller-input\n") &&
             diagnosticMatches && before == after;
         rewind(input);
         passed = passed && fgetc(input) == (redirMode ? 'f' : 'c');
+        if (groupMode) {
+            NSString *groupPath = [path stringByAppendingString:@".group"];
+            NSString *nestedPath = [path stringByAppendingString:@".nested"];
+            NSString *group = [NSString stringWithContentsOfFile:groupPath encoding:NSUTF8StringEncoding error:NULL];
+            NSString *nested = [NSString stringWithContentsOfFile:nestedPath encoding:NSUTF8StringEncoding error:NULL];
+            BOOL contentsMatch = [group isEqualToString:@"outer:local-input\npipeline\nlast\nbefore exit\n"] &&
+                [nested isEqualToString:@"inner\ninner stderr\n"];
+            dprintf(STDERR_FILENO, "compound redirect contents: %s\n", contentsMatch ? "PASS" : "FAIL");
+            passed = passed && contentsMatch;
+            unlink(groupPath.fileSystemRepresentation);
+            unlink(nestedPath.fileSystemRepresentation);
+        }
         BOOL hostPreserved = YES;
         if (redirMode) {
             char marker[5];
