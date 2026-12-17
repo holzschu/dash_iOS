@@ -684,6 +684,8 @@ evalsubshell(union node *n, int flags)
 	struct jmploc jmploc;
 	struct jmploc *savehandler = handler;
 	struct stackmark smark;
+	struct shparam saveparam = shellparam;
+	char **params;
 	struct parsefile *file_stop = parsefile;
 	struct localvar_list *localvar_stop = pushlocalvars(0);
 	struct redirtab *redir_stop = pushredir(n->nredir.redirect);
@@ -695,6 +697,13 @@ evalsubshell(union node *n, int flags)
 
 	SAVEINT(saveint);
 	setstackmark(&smark);
+	/* shift edits the vector in place and set may free an owned vector. */
+	params = stalloc((saveparam.nparam + 1) * sizeof *params);
+	for (int i = 0; i < saveparam.nparam; i++)
+		params[i] = saveparam.p[i];
+	params[saveparam.nparam] = NULL;
+	shellparam.malloc = 0;
+	shellparam.p = params;
 	if ((e = setjmp(jmploc.loc))) {
 		status = exception == EXEXIT && savestatus >= 0 ? savestatus : exitstatus;
 	} else {
@@ -708,6 +717,8 @@ evalsubshell(union node *n, int flags)
 	unwindredir(redir_stop);
 	unwindfiles(file_stop);
 	unwindlocalvars(localvar_stop);
+	freeparam(&shellparam);
+	shellparam = saveparam;
 	popstackmark(&smark);
 	savestatus = savesavestatus;
 	evalskip = saveevalskip;
