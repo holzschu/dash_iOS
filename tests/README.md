@@ -106,10 +106,12 @@ The iOS login marker must be exported through Dash's variable table so a child i
 
 `script-fd` holds an unrelated host file at descriptor 7 and runs a script containing `exec 7<&0 </dev/null`. It checks that stdin reaches EOF, nested redirections restore the logical descriptor, and `exec <&7 7<&-` restores the caller input and closes the logical alias. It also checks the host file contents and open descriptor count. A read from the closed alias must report a redirection error.
 
+`missing-redir` captures the diagnostic from a missing command in backquotes and in an assignment, checks status 127 for the assignment and a directly redirected invocation, then reads caller stdin and writes to caller stdout and stderr. It also checks the open descriptor count after Dash exits. The alarm bounds the capture if a duplicate writer prevents EOF.
+
 Build as for `pipelines.m`, replacing the source and executable name with `input-lifetime.m` and `input-lifetime`. Run each case in a fresh process:
 
 ```sh
-for scenario in borrowed script stdout-alias stderr-dup script-fd; do
+for scenario in borrowed script stdout-alias stderr-dup script-fd missing-redir; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/input-lifetime" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```

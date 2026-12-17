@@ -135,6 +135,9 @@ STATIC int evalfun(struct funcnode *, int, char **, int);
 STATIC void prehash(union node *);
 STATIC int eprintlist(struct output *, struct strlist *, int);
 STATIC int bltincmd(int, char **);
+#if TARGET_OS_IPHONE
+static void restore_command_streams(FILE *, FILE *, FILE *, FILE *, FILE *, FILE *);
+#endif
 
 
 STATIC const struct builtincmd bltin = {
@@ -1110,7 +1113,8 @@ evalbackcmd(union node *n, struct backcmd *result)
 		mklocal("PWD", 0);
 		mklocal("OLDPWD", 0);
 		ifsfree();
-		evaltree(n, 0);
+		/* A short capture may be consumed without a subsequent job wait. */
+		back_exitstatus = evaltree(n, 0);
 		flushall();
 	}
 	thread_stdout = old_stdout;
@@ -1227,6 +1231,7 @@ evalcommand(union node *cmd, int flags)
 	int vlocal;
 #if TARGET_OS_IPHONE
 	char* argv_0;
+	int report_missing = 0;
 #endif
 
 	errlinno = lineno = cmd->ncmd.linno;
@@ -1385,7 +1390,7 @@ bail:
 				argv[0] = newName;
 			} else {
 				free(newName);
-				sh_warnx("%s: %s", argv[0], errmsg(ENOENT, E_EXEC));
+				report_missing = 1;
 			}
 		}
 		if (cmdentry.cmdtype == CMDERROR) 
@@ -1398,6 +1403,22 @@ bail:
 	/* Execute the command. */
 	switch (cmdentry.cmdtype) {
 	case CMDUNKNOWN:
+#if TARGET_OS_IPHONE
+		{
+			FILE *borrowed_stdin = thread_stdin;
+			FILE *borrowed_stdout = thread_stdout;
+			FILE *borrowed_stderr = thread_stderr;
+			FILE *input = NULL, *output = NULL, *error = NULL;
+
+			/* No command will take these streams. A pending stderr
+			 * duplicate can otherwise keep a backquote pipe open. */
+			ios_activateChildStreams(&input, &output, &error);
+			if (report_missing)
+				sh_warnx("%s: %s", argv[0], errmsg(ENOENT, E_EXEC));
+			restore_command_streams(input, output, error,
+						borrowed_stdin, borrowed_stdout, borrowed_stderr);
+		}
+#endif
 		status = 127;
 #ifdef FLUSHERR
 		flushout(&errout);
@@ -1489,7 +1510,7 @@ out:
 
 #if TARGET_OS_IPHONE
 static void
-restore_builtin_streams(FILE *old_stdin, FILE *old_stdout, FILE *old_stderr,
+restore_command_streams(FILE *old_stdin, FILE *old_stdout, FILE *old_stderr,
 		       FILE *borrowed_stdin, FILE *borrowed_stdout, FILE *borrowed_stderr)
 {
 	if (old_stdin != NULL) {
@@ -1557,7 +1578,7 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
 #endif
 		status = (*cmd->builtin)(argc, argv);
 #if TARGET_OS_IPHONE
-		restore_builtin_streams(old_stdin, old_stdout, old_stderr,
+		restore_command_streams(old_stdin, old_stdout, old_stderr,
 				borrowed_stdin, borrowed_stdout, borrowed_stderr);
 		old_stdin = old_stdout = old_stderr = NULL;
 #endif
@@ -1570,7 +1591,7 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
 cmddone:
 #if TARGET_OS_IPHONE
 	if (i)
-		restore_builtin_streams(old_stdin, old_stdout, old_stderr,
+		restore_command_streams(old_stdin, old_stdout, old_stderr,
 				borrowed_stdin, borrowed_stdout, borrowed_stderr);
 #endif
 	freestdout();

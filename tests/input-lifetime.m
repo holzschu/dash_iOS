@@ -35,11 +35,28 @@ int main(int argc, char **argv) {
         BOOL scriptMode = redirMode || !strcmp(argv[2], "script");
         BOOL aliasMode = !strcmp(argv[2], "stdout-alias");
         BOOL stderrMode = !strcmp(argv[2], "stderr-dup");
-        if (!scriptMode && !aliasMode && !stderrMode && strcmp(argv[2], "borrowed")) return 2;
+        BOOL missingMode = !strcmp(argv[2], "missing-redir");
+        if (!scriptMode && !aliasMode && !stderrMode && !missingMode && strcmp(argv[2], "borrowed")) return 2;
         NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         NSString *script = @"read value; printf 'INPUT=%s\\n' \"$value\"";
         if (aliasMode) script = @"{ read value; printf 'INPUT=%s\\n' \"$value\" >&9; } 9>&1";
         if (stderrMode) script = @"read value; printf 'INPUT=%s\\n' \"$value\" >&2";
+        if (missingMode) script =
+            @"case `absent-command-240 2>&1` in\n"
+             "  *'absent-command-240: not found') ;;\n"
+             "  *) exit 3 ;;\n"
+             "esac\n"
+             "captured=$(absent-command-240 2>&1)\n"
+             "[ \"$?\" -eq 127 ] || exit 4\n"
+             "case $captured in\n"
+             "  *'absent-command-240: not found') ;;\n"
+             "  *) exit 5 ;;\n"
+             "esac\n"
+             "absent-command-240 </dev/null >/dev/null 2>/dev/null\n"
+             "[ \"$?\" -eq 127 ] || exit 6\n"
+             "read -r value || exit 7\n"
+             "printf 'INPUT=%s\\n' \"$value\"\n"
+             "printf 'stderr restored\\n' >&2";
         if (redirMode) script =
             @"exec 7<&0 </dev/null\n"
              "if read -r value; then exit 3; fi\n"
@@ -88,9 +105,13 @@ int main(int argc, char **argv) {
         FILE *unusedStream = stderrMode ? output : error;
         char actual[64] = {0};
         size_t bytes = fread(actual, 1, sizeof actual - 1, actualStream);
-        int diagnostic = fgetc(unusedStream);
+        char diagnostic[64] = {0};
+        size_t diagnosticBytes = fread(diagnostic, 1, sizeof diagnostic - 1, unusedStream);
+        BOOL diagnosticMatches = missingMode ?
+            diagnosticBytes == sizeof "stderr restored\n" - 1 && !strcmp(diagnostic, "stderr restored\n") :
+            (redirMode ? diagnosticBytes != 0 : diagnosticBytes == 0);
         BOOL passed = status == 0 && bytes == 19 && !strcmp(actual, "INPUT=caller-input\n") &&
-            (redirMode ? diagnostic != EOF : diagnostic == EOF) && before == after;
+            diagnosticMatches && before == after;
         rewind(input);
         passed = passed && fgetc(input) == (redirMode ? 'f' : 'c');
         BOOL hostPreserved = YES;
