@@ -155,6 +155,10 @@ int main(int argc, char **argv) {
         bool directExecZero = !strcmp(argv[2], "direct-exec-zero");
         bool directExecSeven = !strcmp(argv[2], "direct-exec-seven");
         bool execProducerRedirect = !strcmp(argv[2], "pipeline-exec-producer-redirect");
+        bool execCompoundRedirect = !strcmp(argv[2], "pipeline-exec-compound-redirect");
+        bool execCompoundMiddle = !strcmp(argv[2], "pipeline-exec-compound-middle-redirect");
+        bool execCompoundFinal = !strcmp(argv[2], "pipeline-exec-compound-final-redirect");
+        bool execConsumerStdin = !strcmp(argv[2], "pipeline-exec-consumer-stdin");
         bool execConsumerRedirect = !strcmp(argv[2], "pipeline-exec-consumer-redirect");
         bool execDirectRedirect = !strcmp(argv[2], "direct-exec-redirect");
         bool execMiddleRedirect = !strcmp(argv[2], "pipeline-exec-middle-redirect");
@@ -176,6 +180,22 @@ int main(int argc, char **argv) {
         } else if (execProducerRedirect) {
             script = "exec first-line <\"$PATH/missing-redirect\" | first-line; printf '%s:tail\\n' \"$?\"";
             expected = "1:tail\n";
+        } else if (execCompoundRedirect) {
+            script = "{ exec first-line <\"$PATH/missing-redirect\"; printf unreachable; } | first-line; "
+                     "printf '%s:tail\\n' \"$?\"";
+            expected = "1:tail\n";
+        } else if (execCompoundMiddle) {
+            script = "set -e; printf x | { exec first-line <\"$PATH/missing-redirect\"; printf unreachable; } "
+                     "| envprobe zero; printf ':%s:tail' \"$?\"";
+            expected = "ok:0:tail";
+        } else if (execCompoundFinal) {
+            script = "printf x | { exec first-line <\"$PATH/missing-redirect\"; printf unreachable; }; "
+                     "printf '%s:tail\\n' \"$?\"";
+            expected = "2:tail\n";
+        } else if (execConsumerStdin) {
+            script = "printf x | exec </dev/null; status=$?; "
+                     "read -r line && printf '%s:%s:tail\\n' \"$status\" \"$line\"";
+            expected = "0:caller input:tail\n";
         } else if (execConsumerRedirect) {
             script = "printf x | exec first-line 7<&0 <\"$PATH/missing-redirect\"; printf '%s:tail\\n' \"$?\"; "
                      "if { read -r line <&7; } 2>/dev/null; then exit 4; else [ \"$?\" -eq 2 ]; fi";
@@ -387,7 +407,7 @@ int main(int argc, char **argv) {
         ios_setenv("PATH", markerDirectory, 1);
         FILE *input = tmpfile(), *output = tmpfile(), *error = tmpfile();
         if (!input || !output || !error) return 2;
-        if (inputRedirectError || compoundExec || compoundDup || pipelineDup) {
+        if (inputRedirectError || compoundExec || compoundDup || pipelineDup || execConsumerStdin) {
             if (fputs("caller input\n", input) == EOF) return 2;
             rewind(input);
         }
@@ -442,7 +462,7 @@ int main(int argc, char **argv) {
             passed = passed && (substituteError ? strstr(diagnostic, "1bad") != NULL : diagnosticLength == 0);
         }
         if (execProducerRedirect || execConsumerRedirect || execMiddleRedirect || execDirectRedirect ||
-            execProducerMissing || execConsumerMissing) {
+            execCompoundRedirect || execCompoundMiddle || execCompoundFinal || execProducerMissing || execConsumerMissing) {
             rewind(error);
             char diagnostic[PATH_MAX + 128] = {0};
             fread(diagnostic, 1, sizeof diagnostic - 1, error);

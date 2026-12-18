@@ -72,7 +72,6 @@
 extern int ashell_register_owned_streams(FILE *, FILE *, FILE *, void **);
 extern void ashell_unregister_owned_streams(void **);
 #define EV_NOFORK 4 /* don't wait after starting a command -- required for pipes */
-#define EV_PIPE_PRODUCER 8 /* a simple command in the pipeline's inline producer */
 #include <fcntl.h>
 #include "cd.h"
 #define EXPIPE 5 /* End only the inline producer after its pipe loses the reader. */
@@ -868,6 +867,8 @@ static void
 finish_pipeline_producer(void *argument)
 {
 	struct pipeline_producer *producer = argument;
+	if (!producer)
+		return;
 	pipeline_stdout = producer->previous_output;
 	if (producer->output) {
 		fflush(thread_stdout);
@@ -893,10 +894,11 @@ discard_pipeline_streams(void)
 	finish_pipeline_producer(&pending);
 }
 
-static void
-eval_pipeline_producer(struct nodelist **commands, int flags)
+/* Inline stages share the interpreter but unwind their shell state before
+ * the next stage or the pipeline caller resumes. */
+static int
+eval_pipeline_stage(union node *command, int flags, struct pipeline_producer *producer, int isolate)
 {
-	struct pipeline_producer producer = { .commands = commands, .previous_output = pipeline_stdout };
 	struct jmploc frame;
 	struct jmploc *saved_handler = handler;
 	struct stackmark smark;
@@ -905,34 +907,18 @@ eval_pipeline_producer(struct nodelist **commands, int flags)
 	struct redirtab *redir_stop = pushredir(NULL);
 	int saveevalskip = evalskip;
 	int saveloopnest = loopnest;
-	struct cmdentry entry;
-	union node *command = commands[0]->n;
-	int owned = 0;
 	volatile int directory_scope = 0;
 	int direrr = 0;
 	int saveint;
-	int raised;
-	/* Let ios_system own a simple external producer's pending pipe. Activating
-	 * it here would borrow it to the child and postpone EOF until after the
-	 * synchronous WebAssembly queue has already started the consumer.
-	 */
-	if (command->type == NCMD && command->ncmd.args &&
-	    goodname(command->ncmd.args->narg.text)) {
-		find_command(command->ncmd.args->narg.text, &entry, 0, pathval());
-		owned = entry.cmdtype == CMDNORMAL;
-	}
-	// Keep the producer's streams active across the entire syntax tree, rather
-	// than letting its first builtin consume and close the pending redirect.
-	if (!owned)
-		ios_activateChildStreams(&producer.input, &producer.output, &producer.error);
-	pipeline_stdout = producer.output ? thread_stdout : NULL;
+	int raised, status;
+
 	SAVEINT(saveint);
 	setstackmark(&smark);
-	pthread_cleanup_push(finish_pipeline_producer, &producer);
+	pthread_cleanup_push(finish_pipeline_producer, producer);
 	raised = setjmp(frame.loc);
 	if (!raised) {
 		handler = &frame;
-		if (!owned) {
+		if (isolate) {
 			INTOFF;
 			pushdir();
 			directory_scope = 1;
@@ -940,9 +926,9 @@ eval_pipeline_producer(struct nodelist **commands, int flags)
 			pushsubshellvars();
 			pushsubshellredir();
 		}
-		if (command->type == NCMD)
-			flags |= EV_PIPE_PRODUCER;
-		evaltree(command, flags & ~EV_NOFORK);
+		status = evaltree(command, flags);
+	} else {
+		status = exitstatus;
 	}
 	handler = saved_handler;
 	INTOFF;
@@ -955,13 +941,37 @@ eval_pipeline_producer(struct nodelist **commands, int flags)
 	evalskip = saveevalskip;
 	loopnest = saveloopnest;
 	RESTOREINT(saveint);
-	// Publish EOF on success, command-not-found, shell exceptions and cancellation.
+	/* Publish the producer's EOF before waiting for a consumer. */
 	pthread_cleanup_pop(1);
 	if (direrr)
-		sh_error("cannot restore pipeline producer directory");
-	/* Completion of an exec belongs to this stage, like a closed pipe. */
-	if (raised && exception != EXPIPE && exception != EXEND)
+		sh_error("cannot restore pipeline stage directory");
+	if (raised && exception != EXEND && !(producer && exception == EXPIPE))
 		longjmp(saved_handler->loc, raised);
+	return status;
+}
+
+static void
+eval_pipeline_producer(struct nodelist **commands, int flags)
+{
+	struct pipeline_producer producer = { .commands = commands, .previous_output = pipeline_stdout };
+	struct cmdentry entry;
+	union node *command = commands[0]->n;
+	int owned = 0;
+
+	/* Let ios_system own a simple external producer's pending pipe. Activating
+	 * it here would borrow it to the child and postpone EOF until after the
+	 * synchronous WebAssembly queue has already started the consumer.
+	 */
+	if (command->type == NCMD && command->ncmd.args &&
+	    goodname(command->ncmd.args->narg.text)) {
+		find_command(command->ncmd.args->narg.text, &entry, 0, pathval());
+		owned = entry.cmdtype == CMDNORMAL;
+	}
+	/* Keep the producer streams active across the entire syntax tree. */
+	if (!owned)
+		ios_activateChildStreams(&producer.input, &producer.output, &producer.error);
+	pipeline_stdout = producer.output ? thread_stdout : NULL;
+	eval_pipeline_stage(command, flags & ~EV_NOFORK, &producer, !owned);
 }
 #endif
 
@@ -1097,7 +1107,7 @@ evalpipe(union node *n, int flags)
 			// Create stdin for the command:
 			ios_dup2(pip[0], STDIN_FILENO); // sets child_stdin
 			/* The pipeline's final status controls errexit. */
-			int result = evaltree(lplist[j]->n, flags | EV_NOFORK | EV_TESTED);
+			int result = eval_pipeline_stage(lplist[j]->n, flags | EV_NOFORK | EV_TESTED, NULL, 1);
 			if (j == pipelen - 1 && job.pid < 0)
 				last_status = result;
 			discard_pipeline_streams();
@@ -1473,8 +1483,8 @@ bail:
 
 #if TARGET_OS_IPHONE
 		/* A redirection error ends this exec stage of the pipeline. */
-		if (pipeline_exec || (execcmd && (flags & EV_PIPE_PRODUCER)))
-			goto out;
+		if (pipeline_exec || (execcmd && spclbltin > 0 && pipeline_job))
+			exraise(EXEND);
 #endif
 		if (spclbltin > 0)
 			exraise(EXERROR);
