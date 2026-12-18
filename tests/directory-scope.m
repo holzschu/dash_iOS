@@ -1,6 +1,7 @@
 // Exercise inline directory scopes through catalog-routed Dash.
 #import <Foundation/Foundation.h>
 #import <ios_system/ios_system.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
@@ -75,7 +76,7 @@ static BOOL prepare(struct shell_run *run, NSString *root)
     ios_setenv("PATH", root.fileSystemRepresentation, 1);
     if (!run->input) run->input = tmpfile();
     if (!run->output) run->output = tmpfile();
-    run->error = tmpfile();
+    if (!run->error) run->error = tmpfile();
     if (!run->input || !run->output || !run->error ||
         ashell_register_owned_streams(run->input, run->output, run->error, &run->owner)) return NO;
     ios_setStreams(run->input, run->output, run->error);
@@ -155,42 +156,60 @@ static BOOL cwdMatches(NSString *path)
         cwd.st_dev == expected.st_dev && cwd.st_ino == expected.st_ino;
 }
 
-static int cancelScopes(NSString *root)
+static int cancelCommand(NSString *root, BOOL substitution)
 {
+    if (substitution && !dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams")) {
+        dprintf(STDERR_FILENO, "cancel-substitution requires ios_exchangeChildStreams\n");
+        return 2;
+    }
     int input[2], output[2];
     if (pipe(input) || pipe(output)) return 2;
     struct shell_run run = {
-        .session = "cancel",
+        .session = substitution ? "cancel-substitution" : "cancel",
         .input = fdopen(input[0], "r"),
         .output = fdopen(output[1], "w"),
     };
+    if (substitution) {
+        run.error = run.output;
+        run.output = NULL;
+    }
     FILE *ready = fdopen(output[0], "r");
-    if (!run.input || !run.output || !ready || !prepare(&run, root)) return 2;
+    if (!run.input || (!run.output && !run.error) || !ready || !prepare(&run, root)) return 2;
+    int callerFDs[] = {fileno(run.input), fileno(run.output), fileno(run.error)};
     int before = openDescriptors();
     joinMainThread = false;
     // Leave cwd restoration to Dash so ios_system cannot mask a leak.
     backgroundCommandList = @[@"dash *"];
-    launch(&run, @"dash -c 'cd a && (cd .. && (cd b && printf \"ready\\n\" && read -r line))'");
+    NSString *command = substitution
+        ? @"dash -c 'printf x | case $(printf \"ready\\n\" >&2 && read -r line) in *) :;; esac'"
+        : @"dash -c 'cd a && (cd .. && (cd b && printf \"ready\\n\" && read -r line))'";
+    launch(&run, command);
     char marker[16];
+    NSString *inside = substitution ? root : [root stringByAppendingPathComponent:@"b"];
     if (!fgets(marker, sizeof marker, ready) || strcmp(marker, "ready\n") ||
-        !cwdMatches([root stringByAppendingPathComponent:@"b"])) {
-        dprintf(STDERR_FILENO, "cancel: nested scope did not reach its blocking read\n");
+        !cwdMatches(inside)) {
+        dprintf(STDERR_FILENO, "%s: command did not reach its blocking read\n", run.session);
         return 2;
     }
 
     if (ashell_cancel_owned_streams(run.owner)) return 2;
     ios_waitpid(run.pid);
     ashell_wait_owned_streams(run.owner);
-    NSString *expected = [root stringByAppendingPathComponent:@"a"];
+    NSString *expected = substitution ? root : [root stringByAppendingPathComponent:@"a"];
     BOOL restored = cwdMatches(expected);
     if (!restored)
         dprintf(STDERR_FILENO, "cancel: cwd=[%s] expected=[%s]\n",
                 NSFileManager.defaultManager.currentDirectoryPath.fileSystemRepresentation,
                 expected.fileSystemRepresentation);
     int after = openDescriptors();
-    BOOL passed = restored && before == after;
-    dprintf(STDERR_FILENO, "cancel: cwd=%s fd=%d/%d %s\n",
-            restored ? "restored" : "changed", before, after, passed ? "PASS" : "FAIL");
+    BOOL borrowed = YES;
+    for (size_t i = 0; i < sizeof callerFDs / sizeof *callerFDs; ++i)
+        borrowed &= fcntl(callerFDs[i], F_GETFD) >= 0;
+    BOOL passed = restored && before == after && borrowed;
+    dprintf(STDERR_FILENO, "%s: cwd=%s fd=%d/%d borrowed=%s %s\n", run.session,
+            restored ? "restored" : "changed", before, after, borrowed ? "open" : "closed",
+            passed ? "PASS" : "FAIL");
+    if (!borrowed) return 1;
     ashell_unregister_owned_streams(&run.owner);
     ios_setStreams(stdin, stdout, stderr);
     fclose(run.input);
@@ -206,7 +225,8 @@ int main(int argc, char **argv)
     @autoreleasepool {
         BOOL searchOnlyScenario = argc == 3 && !strcmp(argv[2], "search-only");
         BOOL cancelScenario = argc == 3 && !strcmp(argv[2], "cancel");
-        if (argc != 2 && !searchOnlyScenario && !cancelScenario) return 2;
+        BOOL substitutionScenario = argc == 3 && !strcmp(argv[2], "cancel-substitution");
+        if (argc != 2 && !searchOnlyScenario && !cancelScenario && !substitutionScenario) return 2;
         alarm(20);
         NSFileManager *files = NSFileManager.defaultManager;
         NSURL *original = [NSURL fileURLWithPath:files.currentDirectoryPath isDirectory:YES];
@@ -225,8 +245,8 @@ int main(int argc, char **argv)
         initializeEnvironment();
         if (addCommandList([NSString stringWithUTF8String:argv[1]])) return 2;
         replaceCommand(@"scope-gate", @"directory_scope_gate", false);
-        if (searchOnlyScenario || cancelScenario) {
-            int result = cancelScenario ? cancelScopes(root) : searchOnly(root);
+        if (searchOnlyScenario || cancelScenario || substitutionScenario) {
+            int result = searchOnlyScenario ? searchOnly(root) : cancelCommand(root, substitutionScenario);
             ios_setDirectoryURL(original);
             if (![files removeItemAtPath:root error:NULL]) return 2;
             alarm(0);

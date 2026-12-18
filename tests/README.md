@@ -201,9 +201,10 @@ xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -fobjc-a
 xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist"
 xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist" search-only
 xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist" cancel
+xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist" cancel-substitution
 ```
 
-The `cancel` case waits for a shell marker from inside two nested directory scopes, then cancels the owned Dash command tree while its stdin writer stays open. The public background-command list leaves cwd restoration to Dash. The probe checks the physical cwd against the directory entered before the scopes and compares open descriptor counts before dispatch and after cleanup.
+The `cancel-substitution` case cancels a pipeline inside a `case` selector and checks that borrowed streams stay open and the descriptor count returns to baseline. The `cancel` case waits for a shell marker from inside two nested directory scopes, then cancels the owned Dash command tree while its stdin writer stays open. The public background-command list leaves cwd restoration to Dash. The probe checks the physical cwd against the directory entered before the scopes and compares open descriptor counts before dispatch and after cleanup.
 
 # Libtool name-lister probe
 

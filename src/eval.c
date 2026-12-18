@@ -1109,6 +1109,20 @@ expredir(union node *n)
  * of all the rest.)
  */
 #if TARGET_OS_IPHONE
+struct pipeline_setup {
+	struct nodelist **commands;
+	int writer;
+};
+
+static void
+cancel_pipeline_setup(void *argument)
+{
+	volatile struct pipeline_setup *setup = argument;
+	if (setup->writer >= 0)
+		close(setup->writer);
+	free(setup->commands);
+}
+
 extern void ios_IsMainThread(int value);
 #endif
 
@@ -1186,17 +1200,19 @@ evalpipe(union node *n, int flags)
 	volatile struct pipeline_job *outer = pipeline_job;
 	volatile int last_status = -1;
 	pipeline_job = &job;
-	volatile int pending_write = -1;
-	volatile int evaluating_producer = 0;
+	volatile struct pipeline_setup setup = { lplist, -1 };
+	int raised;
 	struct jmploc frame;
 	struct jmploc *saved_handler = handler;
-	if (!setjmp(frame.loc)) {
+	pthread_cleanup_push(cancel_pipeline_setup, (void *)&setup);
+	raised = setjmp(frame.loc);
+	if (!raised) {
 		handler = &frame;
 		for (int j = pipelen - 1; j >= 1; j--) {
 			if (pipe(pip) < 0) {
 				sh_error("Pipe call failed");
 			}
-			pending_write = pip[1];
+			setup.writer = pip[1];
 			// Create stdin for the command:
 			ios_dup2(pip[0], STDIN_FILENO); // sets child_stdin
 			/* The pipeline's final status controls errexit. */
@@ -1206,9 +1222,9 @@ evalpipe(union node *n, int flags)
 			discard_pipeline_streams();
 			// Create stdout for the next command:
 			ios_dup2(pip[1], STDOUT_FILENO);
-			pending_write = -1;
+			setup.writer = -1;
 		}
-		evaluating_producer = 1;
+		setup.commands = NULL; /* The producer takes ownership. */
 		eval_pipeline_producer(lplist, flags);
 		/* A failed redirect can return without dispatching the producer. */
 		discard_pipeline_streams();
@@ -1218,13 +1234,16 @@ evalpipe(union node *n, int flags)
 			status = last_status;
 	} else {
 		int saved_status = exitstatus;
-		int producer_error = evaluating_producer && exception == EXERROR;
+		int producer_error = !setup.commands && exception == EXERROR;
 		handler = saved_handler;
 		/* Publish EOF before waiting for a started native consumer. Restore the
 		 * pane's cancellation target and mode only after that consumer exits. */
 		discard_pipeline_streams();
-		if (pending_write >= 0)
-			close(pending_write);
+		if (setup.writer >= 0) {
+			int writer = setup.writer;
+			setup.writer = -1;
+			close(writer);
+		}
 		if (job.pid >= 0) {
 			int result = pipeline_waitpid(job.pid);
 			if (producer_error && last_status < 0)
@@ -1233,15 +1252,8 @@ evalpipe(union node *n, int flags)
 		if (producer_error && last_status >= 0)
 			saved_status = last_status;
 		exitstatus = saved_status;
-		pipeline_job = outer;
-		if (job.pid >= 0)
-			socket_foreground_pid(job.previous);
-		if (interactiveStatusBefore)
-			ios_startInteractive();
-		else
-			ios_stopInteractive();
-		longjmp(saved_handler->loc, 1);
 	}
+	pthread_cleanup_pop(1);
 	handler = saved_handler;
 	pipeline_job = outer;
 	if (job.pid >= 0)
@@ -1251,11 +1263,41 @@ evalpipe(union node *n, int flags)
 		ios_startInteractive(); 
 	else
 		ios_stopInteractive();
+	if (raised)
+		longjmp(saved_handler->loc, 1);
 #endif
 	return status;
 }
 
 
+
+#if TARGET_OS_IPHONE
+struct substitution_streams {
+	FILE *output, *capture;
+	int reader;
+	void **registration;
+	void (*exchange)(FILE **);
+	FILE *pending[3];
+};
+
+static void
+cancel_substitution(void *argument)
+{
+	struct substitution_streams *streams = argument;
+
+	thread_stdout = streams->output;
+	if (streams->exchange) {
+		discard_pipeline_streams();
+		streams->exchange(streams->pending);
+		discard_pipeline_streams();
+	}
+	ashell_unregister_owned_streams(streams->registration);
+	/* Nobody will read buffered output after cancellation. */
+	fpurge(streams->capture);
+	fclose(streams->capture);
+	close(streams->reader);
+}
+#endif
 
 /*
  * Execute a command inside back quotes.  If it's a builtin command, we
@@ -1322,9 +1364,12 @@ evalbackcmd(union node *n, struct backcmd *result)
 	/* In a pipeline such as "producer | case $(...) in ...", the
 	 * pending endpoints belong to the selected command, not the capture. */
 	void (*exchange)(FILE **) = dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams");
-	FILE *pending[3] = {NULL, NULL, NULL};
+	struct substitution_streams streams = {
+		old_stdout, capture, pip[0], &registration, exchange, {NULL, NULL, NULL}
+	};
 	if (exchange)
-		exchange(pending);
+		exchange(streams.pending);
+	pthread_cleanup_push(cancel_substitution, &streams);
 	thread_stdout = capture;
 	raised = setjmp(jmploc.loc);
 	if (!raised) {
@@ -1344,11 +1389,12 @@ evalbackcmd(union node *n, struct backcmd *result)
 	}
 	if (!raised)
 		flushall();
+	pthread_cleanup_pop(0);
 	thread_stdout = old_stdout;
 	handler = savehandler;
 	if (exchange) {
 		discard_pipeline_streams();
-		exchange(pending);
+		exchange(streams.pending);
 	}
 	ashell_unregister_owned_streams(&registration);
 	fclose(capture);
