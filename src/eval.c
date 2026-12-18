@@ -282,7 +282,7 @@ eval_exec_input(int (*evaluate)(union node *, int), union node *n, int flags,
 	struct jmploc frame;
 	struct jmploc *saved_handler = handler;
 	int raised, status;
-	int error;
+	int error, cancelstate;
 
 	error = ashell_register_owned_streams(stream, stream, stream, &input.registration);
 	if (error) {
@@ -298,7 +298,12 @@ eval_exec_input(int (*evaluate)(union node *, int), union node *n, int flags,
 		status = evaluate(n, flags);
 	}
 	handler = saved_handler;
+	/* Unregister can wait for borrowers. Keep cleanup armed across the
+	 * wait, then close the stream before accepting another cancellation. */
+	ashell_unregister_owned_streams(&input.registration);
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
 	pthread_cleanup_pop(1);
+	pthread_setcancelstate(cancelstate, NULL);
 	if (raised)
 		longjmp(saved_handler->loc, raised);
 	return status;
@@ -491,7 +496,7 @@ eval_compound_redirection(union node *body, union node *redirs, int flags,
 	struct jmploc frame;
 	struct jmploc *saved_handler = handler;
 	struct redirtab *redir_stop = pushredir(redirs);
-	int raised, status = 0, saveint;
+	int raised, status = 0, saveint, cancelstate;
 	int redir_flags = REDIR_PUSH;
 
 	if (!(flags & EV_NOFORK))
@@ -534,7 +539,13 @@ eval_compound_redirection(union node *body, union node *redirs, int flags,
 	INTOFF;
 	unwindredir(redir_stop);
 	handler = saved_handler;
+	if (redirect->registration) {
+		ashell_unregister_owned_streams(&redirect->registration);
+		local_stream_scopes--;
+	}
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
 	pthread_cleanup_pop(1);
+	pthread_setcancelstate(cancelstate, NULL);
 	RESTOREINT(saveint);
 	if (raised)
 		longjmp(saved_handler->loc, raised);
