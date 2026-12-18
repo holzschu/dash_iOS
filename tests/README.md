@@ -154,6 +154,31 @@ codesign --force --sign - .build/probe/environment-reentry
 xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/environment-reentry" "$PWD/.build/dash/src/dash"
 ```
 
+# Overlapping directory scopes
+
+`directory-scope.m` dispatches two root shells through the ios_system command catalog. Each shell enters an inline subshell and runs `cd .` before a native gate blocks it, so both directory scopes hold a saved directory. The gates force entry A, entry B, exit A, exit B and serialize the actual directory changes. Relative file markers verify the physical cwd after each change and after each scope exits. The probe requires distinct dyld image addresses for `dash` and `dashA`, exact stdout from each shell, empty stderr and two successful exits. The probe exercises per-image Dash state in one process. Worker cwd isolation comes from running one shell per extension process.
+
+Use the arm64 simulator ios_system framework and command dictionary from the pipeline setup. Put two copies of the same arm64 simulator Dash dylib into a fresh probe directory. Give the copies distinct loader identities so ios_system can choose a separate interpreter slot for the second shell:
+
+```sh
+for slot in dash dashA; do
+    mkdir -p "$PROBE/Frameworks/$slot.framework"
+    image="$PROBE/Frameworks/$slot.framework/$slot"
+    cp "$DASH_DYLIB" "$image"
+    xcrun install_name_tool -id "@rpath/$slot.framework/$slot" "$image"
+    codesign --force --sign - "$image"
+done
+cat > "$PROBE/dash-routing.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>dash</key><array>
+<string>@rpath/dash.framework/dash</string><string>main</string><string></string><string>file</string>
+</array></dict></plist>
+PLIST
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -fobjc-arc -Wall -Wextra -Wno-unused-parameter -F "$PROBE/Frameworks" -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/directory-scope.m -o "$PROBE/directory-scope"
+xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist"
+```
+
 # Libtool name-lister probe
 
 Run each case in a fresh Dash invocation. The host control uses stock macOS Dash, a nonexistent PATH for the missing-command case, and the system tr for the pipeline:

@@ -1,0 +1,166 @@
+// Exercise overlapping inline directory scopes through catalog-routed Dash.
+#import <Foundation/Foundation.h>
+#import <ios_system/ios_system.h>
+#include <mach-o/dyld.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static dispatch_semaphore_t entered[2], resumeScope[2], secondLeft;
+
+static const struct mach_header *loadedImage(const char *suffix)
+{
+    size_t suffixLength = strlen(suffix);
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        const char *path = _dyld_get_image_name(i);
+        size_t length = strlen(path);
+        if (length >= suffixLength && !strcmp(path + length - suffixLength, suffix))
+            return _dyld_get_image_header(i);
+    }
+    return NULL;
+}
+
+static BOOL waitFor(dispatch_semaphore_t semaphore)
+{
+    return dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+}
+
+int directory_scope_gate(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    if (!strcmp(argv[1], "a-left")) {
+        dprintf(STDERR_FILENO, "a left\n");
+        dispatch_semaphore_signal(resumeScope[1]);
+        return waitFor(secondLeft) ? 0 : 1;
+    }
+    if (!strcmp(argv[1], "b-left")) {
+        dprintf(STDERR_FILENO, "b left\n");
+        dispatch_semaphore_signal(secondLeft);
+        return 0;
+    }
+    if (strcmp(argv[1], "a") && strcmp(argv[1], "b")) return 2;
+    int slot = argv[1][0] == 'b';
+    const struct mach_header *outer = loadedImage("/dash.framework/dash");
+    const struct mach_header *sibling = loadedImage("/dashA.framework/dashA");
+    BOOL imagesMatch = outer && (slot ? sibling && sibling != outer : sibling == NULL);
+    dprintf(STDERR_FILENO, "%s entered: dash=%p dashA=%p %s\n",
+            argv[1], (const void *)outer, (const void *)sibling, imagesMatch ? "PASS" : "FAIL");
+    dispatch_semaphore_signal(entered[slot]);
+    if (!waitFor(resumeScope[slot])) {
+        dprintf(STDERR_FILENO, "%s gate timed out\n", argv[1]);
+        return 1;
+    }
+    return imagesMatch ? 0 : 1;
+}
+
+struct shell_run {
+    const char *session;
+    FILE *input, *output, *error;
+    void *owner;
+    pid_t pid;
+};
+
+static BOOL prepare(struct shell_run *run, NSString *root)
+{
+    ios_switchSession(run->session);
+    ios_setDirectoryURL([NSURL fileURLWithPath:root isDirectory:YES]);
+    ios_setenv("PATH", root.fileSystemRepresentation, 1);
+    run->input = tmpfile();
+    run->output = tmpfile();
+    run->error = tmpfile();
+    if (!run->input || !run->output || !run->error ||
+        ashell_register_owned_streams(run->input, run->output, run->error, &run->owner)) return NO;
+    ios_setStreams(run->input, run->output, run->error);
+    return YES;
+}
+
+static void launch(struct shell_run *run, NSString *command)
+{
+    ios_switchSession(run->session);
+    thread_stdin = run->input;
+    thread_stdout = run->output;
+    thread_stderr = run->error;
+    run->pid = ios_fork();
+    ios_system(command.UTF8String);
+    thread_stdin = stdin;
+    thread_stdout = stdout;
+    thread_stderr = stderr;
+}
+
+static BOOL finish(struct shell_run *run, const char *expected)
+{
+    ios_waitpid(run->pid);
+    ashell_wait_owned_streams(run->owner);
+    int status = ios_getCommandStatus();
+    rewind(run->output);
+    rewind(run->error);
+    char actual[128] = {0}, diagnostic[128] = {0};
+    size_t bytes = fread(actual, 1, sizeof actual - 1, run->output);
+    size_t diagnosticBytes = fread(diagnostic, 1, sizeof diagnostic - 1, run->error);
+    BOOL passed = status == 0 && bytes == strlen(expected) && !strcmp(actual, expected) && !diagnosticBytes;
+    ashell_unregister_owned_streams(&run->owner);
+    ios_setStreams(stdin, stdout, stderr);
+    int inputClose = fclose(run->input), outputClose = fclose(run->output), errorClose = fclose(run->error);
+    passed = passed && !inputClose && !outputClose && !errorClose;
+    dprintf(STDERR_FILENO, "%s completed: status=%d stdout=[%s] stderr=[%s] %s\n",
+            run->session, status, actual, diagnostic, passed ? "PASS" : "FAIL");
+    return passed;
+}
+
+static NSString *commandFor(NSString *slot)
+{
+    return [NSString stringWithFormat:
+        @"dash -c '(cd . || exit 10; scope-gate %@ || exit 11; cd %@ || exit 12; [ -f %@-inside ] || exit 13; printf \"%@ inside\\n\"); "
+         "status=$?; [ \"$status\" -eq 0 ] || exit \"$status\"; "
+         "[ -f outside ] || exit 14; printf \"%@ outside\\n\"; scope-gate %@-left'", slot, slot, slot, slot, slot, slot];
+}
+
+int main(int argc, char **argv)
+{
+    @autoreleasepool {
+        if (argc != 2) return 2;
+        alarm(20);
+        NSFileManager *files = NSFileManager.defaultManager;
+        NSURL *original = [NSURL fileURLWithPath:files.currentDirectoryPath isDirectory:YES];
+        NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        for (NSString *slot in @[@"a", @"b"]) {
+            NSString *directory = [root stringByAppendingPathComponent:slot];
+            NSString *inside = [directory stringByAppendingPathComponent:[slot stringByAppendingString:@"-inside"]];
+            if (![files createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:NULL] ||
+                ![files createFileAtPath:inside contents:NSData.data attributes:nil])
+                return 2;
+        }
+        NSString *marker = [root stringByAppendingPathComponent:@"scope-gate"];
+        if (![files createFileAtPath:[root stringByAppendingPathComponent:@"outside"] contents:NSData.data attributes:nil] ||
+            ![files createFileAtPath:marker contents:NSData.data attributes:nil] || chmod(marker.fileSystemRepresentation, 0755))
+            return 2;
+        initializeEnvironment();
+        if (addCommandList([NSString stringWithUTF8String:argv[1]])) return 2;
+        replaceCommand(@"scope-gate", @"directory_scope_gate", false);
+        struct shell_run runs[2] = {{.session = "scope-a"}, {.session = "scope-b"}};
+        for (int i = 0; i < 2; ++i) {
+            entered[i] = dispatch_semaphore_create(0);
+            resumeScope[i] = dispatch_semaphore_create(0);
+            if (!prepare(&runs[i], root)) return 2;
+        }
+        secondLeft = dispatch_semaphore_create(0);
+        joinMainThread = false;
+        launch(&runs[0], commandFor(@"a"));
+        if (!waitFor(entered[0])) return 1;
+        launch(&runs[1], commandFor(@"b"));
+        if (!waitFor(entered[1])) return 1;
+
+        // Both scopes are open. A unwinds, then its outer gate releases B.
+        // Keep A alive until B has unwound too, so no session cleanup
+        // overlaps either scope's cwd changes.
+        ios_switchSession(runs[0].session);
+        dispatch_semaphore_signal(resumeScope[0]);
+        BOOL first = finish(&runs[0], "a inside\na outside\n");
+        ios_switchSession(runs[1].session);
+        BOOL second = finish(&runs[1], "b inside\nb outside\n");
+        ios_setDirectoryURL(original);
+        if (![files removeItemAtPath:root error:NULL]) return 2;
+        alarm(0);
+        return first && second ? 0 : 1;
+    }
+}
