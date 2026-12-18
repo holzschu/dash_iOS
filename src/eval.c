@@ -485,11 +485,12 @@ finish_compound_redirection(void *argument)
 }
 
 static int
-eval_compound_redirection(union node *n, int flags, struct compound_redirection *redirect)
+eval_compound_redirection(union node *body, union node *redirs, int flags,
+			  struct compound_redirection *redirect)
 {
 	struct jmploc frame;
 	struct jmploc *saved_handler = handler;
-	struct redirtab *redir_stop = pushredir(n->nredir.redirect);
+	struct redirtab *redir_stop = pushredir(redirs);
 	int raised, status = 0, saveint;
 	int redir_flags = REDIR_PUSH;
 
@@ -504,7 +505,7 @@ eval_compound_redirection(union node *n, int flags, struct compound_redirection 
 	raised = setjmp(frame.loc);
 	if (!raised) {
 		handler = &frame;
-		status = redirectsafe(n->nredir.redirect, redir_flags);
+		status = redirectsafe(redirs, redir_flags);
 		if (!status) {
 			/* The whole group owns the streams; native children borrow them. */
 			ios_activateChildStreams(&redirect->input, &redirect->output, &redirect->error);
@@ -525,7 +526,7 @@ eval_compound_redirection(union node *n, int flags, struct compound_redirection 
 					sh_error("cannot keep compound redirections open: %s", strerror(error));
 				local_stream_scopes++;
 			}
-			status = evaltree(n->nredir.n, flags & EV_CONTEXT);
+			status = evaltree(body, flags & EV_CONTEXT);
 		}
 	}
 	INTOFF;
@@ -593,7 +594,7 @@ evaltree(union node *n, int flags)
 			lineno -= funcline - 1;
 		expredir(n->nredir.redirect);
 #if TARGET_OS_IPHONE
-		status = eval_compound_redirection(n, flags, &(struct compound_redirection){0});
+		status = eval_compound_redirection(n->nredir.n, n->nredir.redirect, flags, &(struct compound_redirection){0});
 #else
 		pushredir(n->nredir.redirect);
 		status = redirectsafe(n->nredir.redirect, REDIR_PUSH) ?:
@@ -881,7 +882,7 @@ evalsubshell(union node *n, int flags)
 		pushsubshellredir();
 		loopnest = 0;
 		if (n->nredir.redirect)
-			status = eval_compound_redirection(n, flags, &(struct compound_redirection){0});
+			status = eval_compound_redirection(n->nredir.n, n->nredir.redirect, flags, &(struct compound_redirection){0});
 		else
 			status = evaltree(n->nredir.n, flags & EV_CONTEXT);
 	}
@@ -1016,7 +1017,12 @@ eval_pipeline_stage(union node *command, int flags, struct pipeline_producer *pr
 			if (!producer)
 				use_redirected_stdin();
 		}
-		status = evaltree(command, flags);
+		/* An unredirected list has no NREDIR node. Keep the stage's
+		 * pipe open across builtins until the final command takes it. */
+		if (!producer && (command->type == NSEMI || command->type == NAND || command->type == NOR))
+			status = eval_compound_redirection(command, NULL, flags, &(struct compound_redirection){0});
+		else
+			status = evaltree(command, flags);
 	} else {
 		status = exitstatus;
 	}

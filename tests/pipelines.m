@@ -262,6 +262,10 @@ int main(int argc, char **argv) {
             script = "printf x | exec </dev/null; status=$?; "
                      "read -r line && printf '%s:%s:tail\\n' \"$status\" \"$line\"";
             expected = "0:caller input:tail\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-after-builtin")) {
+            script = "printf 'pipe\\n' | { :; exec first-line seven; }";
+            expected = "pipe\n";
+            expectedStatus = 7;
         } else if (!strcmp(argv[2], "pipeline-exec-compound-reader")) {
             script = "printf x | { exec first-line seven; printf unreachable; }; printf ':%s:tail\\n' \"$?\"";
             expected = "x:7:tail\n";
