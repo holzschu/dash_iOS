@@ -305,7 +305,7 @@ socket_eval_input(int (*evaluate)(union node *, int), union node *n, int flags)
 	unsigned background;
 	int error, raised, status;
 
-	if (n->type == NCMD && !(flags & EV_NOFORK)) {
+	if (!compound_redirects_input && n->type == NCMD && !(flags & EV_NOFORK)) {
 		FILE *stream = open_exec_stdin();
 
 		if (stream)

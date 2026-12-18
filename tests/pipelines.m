@@ -135,6 +135,10 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[2], "group")) {
             script = "{ printf 'one\\n'; printf 'two\\n'; } | first-line";
             expected = "one\n";
+        } else if (!strcmp(argv[2], "compound-stdin")) {
+            script = "exec </dev/null; { read -r line && printf '%s\\n' \"$line\"; } <<EOF\n"
+                     "local\nEOF\nif read -r line; then exit 8; fi";
+            expected = "local\n";
         } else if (!strcmp(argv[2], "nested-case")) {
             // Autoconf builds its variable cache with a case between two
             // pipes. Its selector inspects a subshell's combined output.
