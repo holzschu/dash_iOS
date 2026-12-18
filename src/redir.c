@@ -193,6 +193,10 @@ discard_replaced_streams(void (*exchange)(FILE **), const struct pending_redirs 
 {
 	FILE *child[3] = {NULL, NULL, NULL};
 
+	int cancelstate;
+
+	/* Pending streams have no owner in ios_system while detached. */
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
 	exchange(child);
 	for (int fd = 0; fd < 3; fd++) {
 		FILE *old = child[fd];
@@ -205,6 +209,7 @@ discard_replaced_streams(void (*exchange)(FILE **), const struct pending_redirs 
 			fclose(old);
 	}
 	exchange(child);
+	pthread_setcancelstate(cancelstate, NULL);
 }
 
 static void
