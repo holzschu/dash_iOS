@@ -252,6 +252,7 @@ evalstring(char *s, int flags)
  */
 static unsigned socket_background_input;
 static int compound_redirects_input;
+static unsigned local_stream_scopes;
 
 struct exec_input {
 	FILE *previous;
@@ -265,6 +266,7 @@ restore_exec_input(void *argument)
 	struct exec_input *input = argument;
 
 	thread_stdin = input->previous;
+	local_stream_scopes--;
 	ashell_unregister_owned_streams(&input->registration);
 	fclose(input->stream);
 }
@@ -287,6 +289,7 @@ eval_exec_input(int (*evaluate)(union node *, int), union node *n, int flags,
 		fclose(stream);
 		sh_error("cannot keep exec input open: %s", strerror(error));
 	}
+	local_stream_scopes++;
 	pthread_cleanup_push(restore_exec_input, &input);
 	thread_stdin = stream;
 	raised = setjmp(frame.loc);
@@ -332,7 +335,7 @@ socket_eval_input(int (*evaluate)(union node *, int), union node *n, int flags)
 	if (n->type == NBACKGND || (n->type == NPIPE && n->npipe.backgnd))
 		socket_background_input++;
 	saved_input = thread_stdin;
-	if (!socket_background_input && !(flags & EV_NOFORK) &&
+	if (!socket_background_input && !(flags & (EV_NOFORK | EV_PIPE_EXEC)) &&
 	    (n->type == NCMD || n->type == NPIPE)) {
 		error = begin(&thread_stdin, &lease);
 		if (error) {
@@ -405,6 +408,40 @@ pipeline_exec_command(char **argv, char **envp)
 	ios_execve(argv[0], argv, envp);
 }
 
+/* A local registration waits for borrowers when its scope ends. Give
+ * the deferred child its own streams so the stage can unwind before the
+ * producer starts. Activate command-specific redirects before copying. */
+static int
+stage_deferred_exec_streams(void)
+{
+	FILE *borrowed_stdin = thread_stdin;
+	FILE *borrowed_stdout = thread_stdout;
+	FILE *borrowed_stderr = thread_stderr;
+	FILE *input = NULL, *output = NULL, *error = NULL;
+	int copies[3];
+	int fd, result = 0;
+
+	ios_activateChildStreams(&input, &output, &error);
+	FILE *streams[] = { thread_stdin, thread_stdout, thread_stderr };
+	for (fd = 0; fd < 3; fd++) {
+		copies[fd] = fcntl(fileno(streams[fd]), F_DUPFD_CLOEXEC, 10);
+		if (copies[fd] < 0) {
+			result = errno;
+			break;
+		}
+	}
+	restore_command_streams(input, output, error,
+				borrowed_stdin, borrowed_stdout, borrowed_stderr);
+
+	for (int i = 0; i < fd; i++) {
+		if (!result && ios_dup2(copies[i], i) < 0)
+			result = errno;
+		if (result)
+			close(copies[i]);
+	}
+	return result;
+}
+
 struct compound_redirection {
 	FILE *input, *output, *error;
 	FILE *borrowed_stdin, *borrowed_stdout, *borrowed_stderr;
@@ -421,7 +458,10 @@ finish_compound_redirection(void *argument)
 	/* Setup may have staged one stream before a later redirect failed. */
 	if (!redirect->activated)
 		ios_activateChildStreams(&redirect->input, &redirect->output, &redirect->error);
-	ashell_unregister_owned_streams(&redirect->registration);
+	if (redirect->registration) {
+		local_stream_scopes--;
+		ashell_unregister_owned_streams(&redirect->registration);
+	}
 	restore_command_streams(redirect->input, redirect->output, redirect->error,
 				redirect->borrowed_stdin, redirect->borrowed_stdout, redirect->borrowed_stderr);
 	compound_redirects_input = redirect->previous_input_redirect;
@@ -453,6 +493,11 @@ eval_compound_redirection(union node *n, int flags, struct compound_redirection 
 			ios_activateChildStreams(&redirect->input, &redirect->output, &redirect->error);
 			redirect->activated = 1;
 			if (redirect->input) {
+				/* A deferred exec gets a new FILE on the same descriptor.
+				 * Keep unread pipe bytes out of this scope's stdio buffer. */
+				if ((flags & EV_PIPE_EXEC) && lseek(fileno(thread_stdin), 0, SEEK_CUR) < 0 &&
+				    setvbuf(thread_stdin, NULL, _IONBF, 0) != 0)
+					sh_error("cannot disable buffering on compound input");
 				use_redirected_stdin();
 				compound_redirects_input = 1;
 			}
@@ -461,8 +506,9 @@ eval_compound_redirection(union node *n, int flags, struct compound_redirection 
 									thread_stderr, &redirect->registration);
 				if (error)
 					sh_error("cannot keep compound redirections open: %s", strerror(error));
+				local_stream_scopes++;
 			}
-			status = evaltree(n->nredir.n, flags & EV_TESTED);
+			status = evaltree(n->nredir.n, flags & EV_CONTEXT);
 		}
 	}
 	INTOFF;
@@ -820,7 +866,7 @@ evalsubshell(union node *n, int flags)
 		if (n->nredir.redirect)
 			status = eval_compound_redirection(n, flags, &(struct compound_redirection){0});
 		else
-			status = evaltree(n->nredir.n, flags & EV_TESTED);
+			status = evaltree(n->nredir.n, flags & EV_CONTEXT);
 	}
 	INTOFF;
 	unwindredir(redir_stop);
@@ -1230,6 +1276,7 @@ evalbackcmd(union node *n, struct backcmd *result)
 	close(pip[1]);
 #else
 	jp = NULL;
+	struct shparam saveparam = shellparam;
 	struct parsefile *file_stop = parsefile;
 	struct redirtab *redir_stop = pushredir(NULL);
 	FILE *old_stdout = thread_stdout;
@@ -1251,6 +1298,7 @@ evalbackcmd(union node *n, struct backcmd *result)
 	}
 	struct localvar_list *localvar_stop = pushlocalvars(0);
 	pushdir();
+	shellparam = copy_shell_params();
 	/* In a pipeline such as "producer | case $(...) in ...", the
 	 * pending endpoints belong to the selected command, not the capture. */
 	void (*exchange)(FILE **) = dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams");
@@ -1287,6 +1335,8 @@ evalbackcmd(union node *n, struct backcmd *result)
 	unwindredir(redir_stop);
 	unwindfiles(file_stop);
 	unwindlocalvars(localvar_stop);
+	freeparam(&shellparam);
+	shellparam = saveparam;
 	if (popdir()) {
 		close(pip[0]);
 		sh_error("cannot restore command substitution directory");
@@ -1649,6 +1699,15 @@ bail:
 	case CMDBUILTIN:
 #if TARGET_OS_IPHONE
 		if (pipeline_exec) {
+			if (local_stream_scopes) {
+				int error = stage_deferred_exec_streams();
+
+				if (error) {
+					sh_warnx("cannot prepare exec streams: %s", strerror(error));
+					status = 2;
+					goto bail;
+				}
+			}
 			/* Let ios_system take the pending pipe before evaluating the
 			 * producer. The enclosing pipeline owns the wait and status. */
 			pipeline_exec_command(argv + 1, environment());

@@ -149,7 +149,9 @@ int main(int argc, char **argv) {
         bool closedDup = !strcmp(argv[2], "compound-dup-closed");
         bool producerScope = !strcmp(argv[2], "pipeline-exec-producer-scope");
         bool needsInputFiles = subshellExec || substitutionExec || compoundExec || compoundDup || producerScope;
-        bool fileExec = !strcmp(argv[2], "exec-stdin-file");
+        bool execGroupFile = !strcmp(argv[2], "pipeline-exec-group-file");
+        bool execGroupHeredoc = !strcmp(argv[2], "pipeline-exec-group-heredoc");
+        bool fileExec = execGroupFile || !strcmp(argv[2], "exec-stdin-file");
         bool pipeExec = !strcmp(argv[2], "exec-stdin-pipe");
         bool pipelineDup = !strcmp(argv[2], "pipeline-dup-stdin");
         bool subshellOutputExit = !strcmp(argv[2], "subshell-output-exit");
@@ -172,8 +174,12 @@ int main(int argc, char **argv) {
         bool execConsumerMissing = !strcmp(argv[2], "pipeline-exec-consumer-missing");
         bool emptyEval = !strcmp(argv[2], "pipeline-empty-eval");
         bool emptyEvalMiddle = !strcmp(argv[2], "pipeline-empty-eval-middle");
-        bool descriptorCase = emptyEval || emptyEvalMiddle || needsInputFiles || fileExec || pipeExec || closedDup || execDirectRedirect ||
-            pipelineDup || subshellOutput || substituteChild || substituteExit || substituteError ||
+        bool execGroupOutput = !strcmp(argv[2], "pipeline-exec-group-output");
+        bool execSubshell = !strcmp(argv[2], "pipeline-exec-subshell");
+        bool substituteParameters = !strcmp(argv[2], "substitute-parameters");
+        bool descriptorCase = substituteParameters || emptyEval || emptyEvalMiddle || needsInputFiles ||
+            fileExec || pipeExec || closedDup || execDirectRedirect || pipelineDup || subshellOutput ||
+            substituteChild || substituteExit || substituteError ||
             directExecZero || directExecSeven || !strncmp(argv[2], "pipeline-exec-", 14) ||
             !strcmp(argv[2], "closed-stdout");
         if (emptyEval) {
@@ -186,6 +192,25 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[2], "pipeline-exec-prefix")) {
             script = "FOO=outer; FOO=inner exec envprobe | first-line; printf '%s:%s:tail\\n' \"$?\" \"$FOO\"";
             expected = "inner\n0:outer:tail\n";
+        } else if (execGroupOutput) {
+            script = "printf x | { exec first-line seven; printf unreachable; } >\"$PATH/exec-output\"; "
+                     "rc=$?; printf 'tail:%s\\n' \"$rc\"; exit \"$rc\"";
+            expected = "tail:7\n";
+            expectedStatus = 7;
+        } else if (execGroupFile || execGroupHeredoc) {
+            script = execGroupFile ? ": | { first-line; exec first-line seven; } <\"$PATH/two-lines\"" :
+                                     ": | { first-line; exec first-line seven; } <<EOF\none\ntwo\nEOF";
+            expected = "one\ntwo\n";
+            expectedStatus = 7;
+        } else if (execSubshell) {
+            script = "printf x | (exec first-line seven; printf unreachable); "
+                     "rc=$?; printf ':tail:%s\\n' \"$rc\"; exit \"$rc\"";
+            expected = "x:tail:7\n";
+            expectedStatus = 7;
+        } else if (substituteParameters) {
+            script = "set -- first second; value=$(shift; printf '%s' \"$1\"; set -- inner); "
+                     "printf '%s:%s:%s\\n' \"$value\" \"$1\" \"$2\"";
+            expected = "second:first:second\n";
         } else if (producerScope) {
             script = "FOO=outer; before=$(pwd -P); exec 7<\"$PATH/outer\" || exit 3; "
                      "{ FOO=inner; cd \"$PATH\" && [ -f first-line ] || exit 4; "
@@ -468,6 +493,17 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[2], "command-consumer") || !strncmp(argv[2], "pipeline-error-", 15)) {
             dprintf(2,"pipeline descriptors before=%d after=%d %s\n",descriptorsBefore,descriptorsAfter,descriptorsBefore==descriptorsAfter?"PASS":"FAIL");
             passed=passed&&descriptorsBefore==descriptorsAfter;
+        }
+        if (execGroupOutput) {
+            NSString *path = [[NSString stringWithUTF8String:markerDirectory] stringByAppendingPathComponent:@"exec-output"];
+            NSData *contents = [NSData dataWithContentsOfFile:path];
+            const char expectedFile[] = "x";
+            passed = passed && [contents isEqualToData:[NSData dataWithBytes:expectedFile length:sizeof expectedFile - 1]];
+            if (unlink(path.fileSystemRepresentation)) passed = NO;
+        }
+        if (execGroupOutput || execGroupFile || execGroupHeredoc || execSubshell || substituteParameters) {
+            rewind(error);
+            passed = passed && fgetc(error) == EOF && feof(error);
         }
         if (subshellOutput) {
             NSString *path = [[NSString stringWithUTF8String:markerDirectory] stringByAppendingPathComponent:@"subshell-output"];
