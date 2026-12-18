@@ -131,6 +131,7 @@ int main(int argc, char **argv) {
         const char *script, *expected;
         char hereScript[640], hereExpected[544];
         int expectedStatus = 0;
+        bool inputRedirectError = !strcmp(argv[2], "pipeline-error-input-redirect");
         if (!strcmp(argv[2], "group")) {
             script = "{ printf 'one\\n'; printf 'two\\n'; } | first-line";
             expected = "one\n";
@@ -174,6 +175,11 @@ int main(int argc, char **argv) {
             expected = "private\nprivate\nouter\ninner\nouter\nouter\npipe\nouter\n";
         } else if (!strcmp(argv[2], "command-consumer")) {
             script = "printf 'x\\n' | command first-line"; expected = "x\n";
+        } else if (inputRedirectError) {
+            // A shell identifier lets the external producer's pipe stay pending for ios_system.
+            script = "envprobe <\"$PATH/missing-input\" | first-line >>\"$PATH/append-output\"; "
+                     "printf '%s\\n' \"$?\"; printf 'continued\\n' | first-line; first-line";
+            expected = "1\ncontinued\ncaller input\n";
         } else if (!strcmp(argv[2], "pipeline-error-middle")) {
             script = "envprobe | absent-consumer-1280 | first-line; printf '%s\\n' \"$?\"";
             expected = "1\n"; // first-line saw EOF
@@ -213,6 +219,10 @@ int main(int argc, char **argv) {
         ios_setenv("PATH", markerDirectory, 1);
         FILE *input = tmpfile(), *output = tmpfile(), *error = tmpfile();
         if (!input || !output || !error) return 2;
+        if (inputRedirectError) {
+            if (fputs("caller input\n", input) == EOF) return 2;
+            rewind(input);
+        }
         void *registration = NULL;
         if (ashell_register_owned_streams(input, output, error, &registration)) return 2;
         ios_setStreams(input, output, error);
@@ -245,6 +255,20 @@ int main(int argc, char **argv) {
             char diagnostic[512] = {0};
             fread(diagnostic, 1, sizeof(diagnostic) - 1, error);
             passed = passed && strstr(diagnostic, "absent-consumer-1280: not found");
+        }
+        if (inputRedirectError) {
+            rewind(error);
+            char diagnostic[PATH_MAX + 128] = {0};
+            fread(diagnostic, 1, sizeof(diagnostic) - 1, error);
+            passed = passed && strstr(diagnostic, "cannot open ") && strstr(diagnostic, "/missing-input:");
+
+            char appendPath[PATH_MAX];
+            snprintf(appendPath, sizeof(appendPath), "%s/append-output", markerDirectory);
+            FILE *append = fopen(appendPath, "r");
+            BOOL empty = append && fgetc(append) == EOF && feof(append);
+            if (append && fclose(append)) empty = NO;
+            if (unlink(appendPath)) empty = NO;
+            passed = passed && empty;
         }
         ios_setStreams(stdin, stdout, stderr);
         if (fclose(input) || fclose(output) || fclose(error)) return 1;

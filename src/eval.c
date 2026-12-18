@@ -1069,6 +1069,8 @@ evalpipe(union node *n, int flags)
 		}
 		evaluating_producer = 1;
 		eval_pipeline_producer(lplist, flags);
+		/* A failed redirect can return without dispatching the producer. */
+		discard_pipeline_streams();
 		/* A later producer may already have overwritten the session status. */
 		status = job.pid >= 0 ? pipeline_waitpid(job.pid) : 0;
 		if (last_status >= 0)
