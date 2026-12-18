@@ -45,7 +45,9 @@
 #include <stdio.h>
 #define REDIR_EXEC_STDIN 04	/* retain stdin for exec without a command */
 #define REDIR_USE_EXEC_STDIN 010 /* resolve sources against persistent stdin */
+#define REDIR_PIPE_EXEC 020	/* preserve persistent closed stdin for deferred exec */
 FILE *open_exec_stdin(void);
+void stage_child_input(void (*)(FILE **), FILE *);
 void use_redirected_stdin(void);
 void pushsubshellredir(void);
 void close_shell_redirs(void *);

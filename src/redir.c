@@ -91,6 +91,7 @@ MKINIT __thread struct redirtab *redirlist;
  */
 static __thread int shell_fds[10] = { [0 ... 9] = INHERITED };
 #define REDIR_CLOEXEC O_CLOEXEC
+static int read_closed_stdin(void *, char *, int);
 #else
 /* Bit map of currently closed file descriptors. */
 static unsigned closed_redirs;
@@ -171,6 +172,17 @@ prepare_child_fd(int fd, int actual)
 	__builtin_unreachable();
 }
 
+/* The caller has already retired any pending stdin it is replacing. */
+void
+stage_child_input(void (*exchange)(FILE **), FILE *input)
+{
+	FILE *child[3] = {NULL, NULL, NULL};
+
+	exchange(child);
+	child[0] = input;
+	exchange(child);
+}
+
 struct pending_redirs {
 	volatile int fd[3];
 };
@@ -186,7 +198,7 @@ discard_replaced_streams(void (*exchange)(FILE **), const struct pending_redirs 
 	for (int fd = 0; fd < 3; fd++) {
 		FILE *old = child[fd];
 
-		if (pending->fd[fd] < 0 || !old)
+		if (pending->fd[fd] == INHERITED || !old)
 			continue;
 		child[fd] = NULL;
 		if (old != child[0] && old != child[1] && old != child[2] &&
@@ -226,9 +238,12 @@ redirect(union node *redir, int flags)
 	struct jmploc *saved_handler = handler;
 	int streams[3];
 	void (*exchange)(FILE **);
+	int closed_exec_input = (flags & REDIR_PIPE_EXEC) && shell_fds[0] == CLOSED;
 	int raised;
 
-	if (!redir)
+	exchange = redir || closed_exec_input ? dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams") : NULL;
+	closed_exec_input = closed_exec_input && exchange;
+	if (!redir && !closed_exec_input)
 		return;
 	streams[0] = (flags & REDIR_USE_EXEC_STDIN) && shell_fds[0] != INHERITED ?
 		shell_fds[0] : fileno(thread_stdin);
@@ -237,7 +252,6 @@ redirect(union node *redir, int flags)
 	INTOFF;
 	/* Pipe endpoints are staged before evaluating a consumer's redirects.
 	 * They are the initial sources, even before ios_system starts the child. */
-	exchange = dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams");
 	if (exchange) {
 		FILE *child[3] = {NULL, NULL, NULL};
 
@@ -246,6 +260,10 @@ redirect(union node *redir, int flags)
 			if (child[fd])
 				streams[fd] = fileno(child[fd]);
 		exchange(child);
+	}
+	if (closed_exec_input) {
+		streams[0] = CLOSED;
+		pending.fd[0] = CLOSED;
 	}
 	/* An expanded heredoc can dispatch commands while opening its input.
 	 * Keep earlier redirects out of ios_system's next-command streams. */
@@ -295,7 +313,8 @@ redirect(union node *redir, int flags)
 	 * kqueue descriptor rejects ordinary reads and writes, so a close
 	 * travels through the usual stream handoff without closing the
 	 * caller's descriptor. Materialize only the final close for a slot. */
-	for (int fd = 0; fd < 3; fd++) {
+	closed_exec_input = closed_exec_input && pending.fd[0] == CLOSED;
+	for (int fd = closed_exec_input ? 1 : 0; fd < 3; fd++) {
 		if (pending.fd[fd] == CLOSED) {
 			int closed = kqueue();
 
@@ -306,12 +325,19 @@ redirect(union node *redir, int flags)
 	}
 	if (exchange)
 		discard_replaced_streams(exchange, &pending);
-	for (int fd = 0; fd < 3; fd++) {
+	for (int fd = closed_exec_input ? 1 : 0; fd < 3; fd++) {
 		if (pending.fd[fd] == INHERITED)
 			continue;
 		if (ios_dup2(pending.fd[fd], fd) < 0)
 			sh_error("%d: %s", fd, strerror(errno));
 		pending.fd[fd] = CLOSED;
+	}
+	if (closed_exec_input) {
+		FILE *input = funopen(NULL, read_closed_stdin, NULL, NULL, NULL);
+
+		if (!input)
+			sh_error("0: %s", strerror(errno));
+		stage_child_input(exchange, input);
 	}
 done:
 	handler = saved_handler;

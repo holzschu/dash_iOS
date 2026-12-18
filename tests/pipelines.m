@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <limits.h>
+#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 
@@ -31,6 +32,13 @@ int pipeline_shell_main(int argc, char **argv) {
 }
 
 int pipeline_first_main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "closed")) {
+        errno = 0;
+        if (fgetc(thread_stdin) != EOF || errno != EBADF || !ferror(thread_stdin))
+            return 8;
+        fputs("closed", thread_stdout);
+        return 7;
+    }
     char *line = NULL;
     size_t capacity = 0;
     ssize_t length = getline(&line, &capacity, thread_stdin);
@@ -232,6 +240,16 @@ int main(int argc, char **argv) {
             script = "printf x | { exec first-line <\"$PATH/missing-redirect\"; printf unreachable; }; "
                      "printf '%s:tail\\n' \"$?\"";
             expected = "2:tail\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-closed-stdin")) {
+            script = "printf x | { exec 0<&-; exec envprobe seven; }";
+            expected = "ok";
+            expectedStatus = 7;
+        } else if (!strcmp(argv[2], "pipeline-exec-closed-stdin-read")) {
+            script = "printf x | { exec 0<&-; exec first-line closed; printf unreachable; }; "
+                     "[ \"$?\" -eq 7 ] || exit 9; "
+                     "printf x | { exec 0<&-; exec first-line closed; }";
+            expected = "closedclosed";
+            expectedStatus = 7;
         } else if (execConsumerStdin) {
             script = "printf x | exec </dev/null; status=$?; "
                      "read -r line && printf '%s:%s:tail\\n' \"$status\" \"$line\"";

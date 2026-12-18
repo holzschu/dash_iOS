@@ -26,7 +26,7 @@ Return to the repository root, copy the prerequisite's `Resources/commandDiction
 
 ```sh
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -isysroot "$simulator_sdk" -fobjc-arc -Wall -Wextra -Wno-unused-parameter -F .build/probe/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/pipelines.m -o .build/probe/pipelines
-for scenario in group compound-stdin early-reader heredoc heredoc-512 heredoc-513 subshell-next subshell-status subshell-output subshell-output-exit subshell-exec-stdin substitution-exec-stdin substitute-child substitute-exit substitute-error substitute-parameters compound-exec-stdin compound-dup-stdin compound-dup-closed exec-stdin-file exec-stdin-pipe closed-stdout wasm-producer-eof wasm-producer-fails wasm-consumer-skips pipeline-environment pipeline-error-unwind pipeline-error-next pipeline-error-missing pipeline-error-middle pipeline-error-both pipeline-error-input-redirect command-consumer pipeline-empty-eval pipeline-empty-eval-middle pipeline-exec-producer pipeline-exec-substitution pipeline-exec-producer-seven pipeline-exec-last-seven pipeline-exec-errexit pipeline-exec-middle pipeline-exec-prefix pipeline-exec-producer-scope pipeline-exec-producer-redirect pipeline-exec-compound-redirect pipeline-exec-compound-middle-redirect pipeline-exec-compound-final-redirect pipeline-exec-compound-reader pipeline-exec-group-output pipeline-exec-subshell pipeline-exec-stage-parameters pipeline-exec-stage-parameters-error pipeline-exec-consumer-stdin pipeline-exec-consumer-redirect pipeline-exec-middle-redirect pipeline-exec-producer-missing pipeline-exec-consumer-missing direct-exec-redirect direct-exec-zero direct-exec-seven unset-semantics unset-environment; do
+for scenario in group compound-stdin early-reader heredoc heredoc-512 heredoc-513 subshell-next subshell-status subshell-output subshell-output-exit subshell-exec-stdin substitution-exec-stdin substitute-child substitute-exit substitute-error substitute-parameters compound-exec-stdin compound-dup-stdin compound-dup-closed exec-stdin-file exec-stdin-pipe closed-stdout wasm-producer-eof wasm-producer-fails wasm-consumer-skips pipeline-environment pipeline-error-unwind pipeline-error-next pipeline-error-missing pipeline-error-middle pipeline-error-both pipeline-error-input-redirect command-consumer pipeline-empty-eval pipeline-empty-eval-middle pipeline-exec-producer pipeline-exec-substitution pipeline-exec-producer-seven pipeline-exec-last-seven pipeline-exec-errexit pipeline-exec-middle pipeline-exec-prefix pipeline-exec-producer-scope pipeline-exec-producer-redirect pipeline-exec-compound-redirect pipeline-exec-compound-middle-redirect pipeline-exec-compound-final-redirect pipeline-exec-compound-reader pipeline-exec-closed-stdin pipeline-exec-group-output pipeline-exec-subshell pipeline-exec-stage-parameters pipeline-exec-stage-parameters-error pipeline-exec-consumer-stdin pipeline-exec-consumer-redirect pipeline-exec-middle-redirect pipeline-exec-producer-missing pipeline-exec-consumer-missing direct-exec-redirect direct-exec-zero direct-exec-seven unset-semantics unset-environment; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/pipelines" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```
@@ -34,7 +34,7 @@ done
 With an ios_system framework exporting `ios_exchangeChildStreams`, also run:
 
 ```sh
-for scenario in nested-case pipeline-dup-stdin pipeline-exec-last-zero pipeline-exec-group-file pipeline-exec-group-heredoc; do
+for scenario in nested-case pipeline-dup-stdin pipeline-exec-last-zero pipeline-exec-group-file pipeline-exec-group-heredoc pipeline-exec-closed-stdin-read; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/pipelines" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```
@@ -56,6 +56,8 @@ In `nested-case`, the middle stage expands a command substitution before choosin
 `pipeline-exec-*` exercises `exec` in producer, middle and final stages through native commands. It checks pipeline continuation, substitution capture, the final reader status, and `set -e` with that status. `pipeline-exec-last-zero` also verifies that the final stage can alias pipe input and that its environment assignment and descriptor alias are scoped to that stage. `direct-exec-zero` and `direct-exec-seven` require a standalone `exec` to end the shell with the native command status. These cases check exact output and descriptor counts.
 
 `pipeline-exec-prefix` and `pipeline-exec-producer-scope` check the child command environment and restoration of caller variables, directory and fd 7. The producer, middle and consumer redirect cases require a missing-input diagnostic and pipeline continuation according to the final stage status. The compound redirect cases check that a failed `exec` skips the rest of its group in the producer, middle or final stage while the outer list continues. `pipeline-exec-consumer-stdin` checks that an operandless `exec </dev/null` in the consumer leaves the caller able to read its original input. The missing-command cases require the runtime diagnostic and final stage statuses of 1 and 127. `direct-exec-redirect` checks that the same redirect failure ends a standalone shell with status 2.
+
+`pipeline-exec-closed-stdin` requires `printf x | { exec 0<&-; exec envprobe seven; }` to print `ok` and return 7 with unchanged descriptor counts. `pipeline-exec-closed-stdin-read` uses a native reader that requires `EBADF` from stdin and checks the same status and descriptor counts.
 
 `pipeline-exec-compound-reader` verifies that the reader gets its input, skips the remainder of its group after `exec`, and returns status 7 to the outer list. The positional-parameter cases exercise `shift` and `set --` in a producer and check the original caller arguments after normal completion and after an `exec` redirect error.
 
@@ -195,6 +197,7 @@ cat > "$PROBE/dash-routing.plist" <<'PLIST'
 PLIST
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -fobjc-arc -Wall -Wextra -Wno-unused-parameter -F "$PROBE/Frameworks" -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/directory-scope.m -o "$PROBE/directory-scope"
 xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist"
+xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist" search-only
 ```
 
 # Libtool name-lister probe

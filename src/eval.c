@@ -418,12 +418,23 @@ stage_deferred_exec_streams(void)
 	FILE *borrowed_stdout = thread_stdout;
 	FILE *borrowed_stderr = thread_stderr;
 	FILE *input = NULL, *output = NULL, *error = NULL;
+	FILE *closed_input = NULL;
+	void (*exchange)(FILE **);
 	int copies[3];
-	int fd, result = 0;
+	int fd, first = 0, result = 0;
 
 	ios_activateChildStreams(&input, &output, &error);
+	exchange = input && fileno(thread_stdin) < 0 ?
+		dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams") : NULL;
+	if (exchange) {
+		/* The pending closed FILE already belongs to the deferred child. */
+		closed_input = thread_stdin;
+		thread_stdin = input;
+		input = NULL;
+		first = 1;
+	}
 	FILE *streams[] = { thread_stdin, thread_stdout, thread_stderr };
-	for (fd = 0; fd < 3; fd++) {
+	for (fd = first; fd < 3; fd++) {
 		copies[fd] = fcntl(fileno(streams[fd]), F_DUPFD_CLOEXEC, 10);
 		if (copies[fd] < 0) {
 			result = errno;
@@ -433,11 +444,17 @@ stage_deferred_exec_streams(void)
 	restore_command_streams(input, output, error,
 				borrowed_stdin, borrowed_stdout, borrowed_stderr);
 
-	for (int i = 0; i < fd; i++) {
+	for (int i = first; i < fd; i++) {
 		if (!result && ios_dup2(copies[i], i) < 0)
 			result = errno;
 		if (result)
 			close(copies[i]);
+	}
+	if (closed_input) {
+		if (result)
+			fclose(closed_input);
+		else
+			stage_child_input(exchange, closed_input);
 	}
 	return result;
 }
@@ -1548,6 +1565,8 @@ evalcommand(union node *cmd, int flags)
 	preverrout.stream = thread_stdout;
 	if (execcmd && argc == 1)
 		redir_flags |= REDIR_EXEC_STDIN;
+	if (pipeline_exec)
+		redir_flags |= REDIR_PIPE_EXEC;
 	argv_0 = NULL;
 #endif
 	expredir(cmd->ncmd.redirect);
@@ -1753,7 +1772,9 @@ restore_command_streams(FILE *old_stdin, FILE *old_stdout, FILE *old_stderr,
 		       FILE *borrowed_stdin, FILE *borrowed_stdout, FILE *borrowed_stderr)
 {
 	if (old_stdin != NULL) {
-		if (fileno(thread_stdin) > 2 && thread_stdin != borrowed_stdin &&
+		int fd = fileno(thread_stdin);
+
+		if ((fd < 0 || fd > 2) && thread_stdin != borrowed_stdin &&
 		    thread_stdin != thread_stdout && thread_stdin != thread_stderr &&
 		    thread_stdin != borrowed_stdout && thread_stdin != borrowed_stderr)
 			fclose(thread_stdin);
