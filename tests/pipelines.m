@@ -135,11 +135,22 @@ int main(int argc, char **argv) {
         bool subshellExec = !strcmp(argv[2], "subshell-exec-stdin");
         bool substitutionExec = !strcmp(argv[2], "substitution-exec-stdin");
         bool compoundExec = !strcmp(argv[2], "compound-exec-stdin");
-        bool needsInputFiles = subshellExec || substitutionExec || compoundExec;
+        bool compoundDup = !strcmp(argv[2], "compound-dup-stdin");
+        bool closedDup = !strcmp(argv[2], "compound-dup-closed");
+        bool needsInputFiles = subshellExec || substitutionExec || compoundExec || compoundDup;
         bool fileExec = !strcmp(argv[2], "exec-stdin-file");
         bool pipeExec = !strcmp(argv[2], "exec-stdin-pipe");
-        bool descriptorCase = needsInputFiles || fileExec || pipeExec || !strcmp(argv[2], "closed-stdout");
-        if (fileExec) {
+        bool descriptorCase = needsInputFiles || fileExec || pipeExec || closedDup || !strcmp(argv[2], "closed-stdout");
+        if (compoundDup) {
+            script = "exec <\"$PATH/outer\" || exit 3; "
+                     "{ read -r line <&3 && printf '%s\\n' \"$line\"; } 3<&0 || exit 4; "
+                     "{ read -r line <&3 && printf '%s\\n' \"$line\"; } <\"$PATH/inner\" 3<&0";
+            expected = "outer\ninner\n";
+        } else if (closedDup) {
+            script = "{ : 3>&1; } >&-";
+            expected = "";
+            expectedStatus = 2;
+        } else if (fileExec) {
             script = "exec <\"$PATH/two-lines\" || exit 3; first-line || exit 4; first-line";
             expected = "one\ntwo\n";
         } else if (pipeExec) {
@@ -277,7 +288,7 @@ int main(int argc, char **argv) {
         ios_setenv("PATH", markerDirectory, 1);
         FILE *input = tmpfile(), *output = tmpfile(), *error = tmpfile();
         if (!input || !output || !error) return 2;
-        if (inputRedirectError || compoundExec) {
+        if (inputRedirectError || compoundExec || compoundDup) {
             if (fputs("caller input\n", input) == EOF) return 2;
             rewind(input);
         }
@@ -312,6 +323,13 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[2], "command-consumer") || !strncmp(argv[2], "pipeline-error-", 15)) {
             dprintf(2,"pipeline descriptors before=%d after=%d %s\n",descriptorsBefore,descriptorsAfter,descriptorsBefore==descriptorsAfter?"PASS":"FAIL");
             passed=passed&&descriptorsBefore==descriptorsAfter;
+        }
+        if (closedDup) {
+            rewind(error);
+            char diagnostic[512] = {0};
+            fread(diagnostic, 1, sizeof diagnostic - 1, error);
+            dprintf(STDERR_FILENO, "Closed descriptor diagnostic: [%s]\n", diagnostic);
+            passed = passed && strstr(diagnostic, "Bad file descriptor");
         }
         if (!strcmp(argv[2], "pipeline-error-missing")) {
             rewind(error);

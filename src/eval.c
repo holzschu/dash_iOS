@@ -413,7 +413,10 @@ eval_compound_redirection(union node *n, int flags, struct compound_redirection 
 	struct jmploc *saved_handler = handler;
 	struct redirtab *redir_stop = pushredir(n->nredir.redirect);
 	int raised, status = 0, saveint;
+	int redir_flags = REDIR_PUSH;
 
+	if (!(flags & EV_NOFORK))
+		redir_flags |= REDIR_USE_EXEC_STDIN;
 	redirect->borrowed_stdin = thread_stdin;
 	redirect->borrowed_stdout = thread_stdout;
 	redirect->borrowed_stderr = thread_stderr;
@@ -423,7 +426,7 @@ eval_compound_redirection(union node *n, int flags, struct compound_redirection 
 	raised = setjmp(frame.loc);
 	if (!raised) {
 		handler = &frame;
-		status = redirectsafe(n->nredir.redirect, REDIR_PUSH);
+		status = redirectsafe(n->nredir.redirect, redir_flags);
 		if (!status) {
 			/* The whole group owns the streams; native children borrow them. */
 			ios_activateChildStreams(&redirect->input, &redirect->output, &redirect->error);

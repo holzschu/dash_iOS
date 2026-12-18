@@ -44,6 +44,7 @@
 #if TARGET_OS_IPHONE
 #include <stdio.h>
 #define REDIR_EXEC_STDIN 04	/* retain stdin for exec without a command */
+#define REDIR_USE_EXEC_STDIN 010 /* resolve sources against persistent stdin */
 FILE *open_exec_stdin(void);
 void use_redirected_stdin(void);
 void pushsubshellredir(void);

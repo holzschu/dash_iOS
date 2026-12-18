@@ -207,7 +207,8 @@ redirect(union node *redir, int flags)
 
 	if (!redir)
 		return;
-	streams[0] = fileno(thread_stdin);
+	streams[0] = (flags & REDIR_USE_EXEC_STDIN) && shell_fds[0] != INHERITED ?
+		shell_fds[0] : fileno(thread_stdin);
 	streams[1] = fileno(thread_stdout);
 	streams[2] = fileno(thread_stderr);
 	INTOFF;
@@ -231,7 +232,11 @@ redirect(union node *redir, int flags)
 			if (source >= 0) {
 				int actual = source < 3 ? streams[source] : shell_fds[source];
 
-				if (actual < 0)
+				/* A kqueue stands in for a closed standard stream in
+				 * ios_system. A no-op kevent identifies it without
+				 * changing the descriptor or registering any events. */
+				if (actual < 0 ||
+				    (source < 3 && kevent(actual, NULL, 0, NULL, 0, NULL) == 0))
 					sh_error("%d: %s", source, strerror(EBADF));
 				if (source == fd)
 					continue;
