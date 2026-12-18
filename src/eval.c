@@ -900,16 +900,19 @@ finish_pipeline_producer(void *argument)
 	free(producer->commands);
 }
 
-/* A lookup or redirection failure leaves the pipe in ios_system's pending
- * streams. Close it before another stage can inherit it or wait for EOF. */
+/* An undispatched stage can leave pipe endpoints and redirections pending.
+ * Close them before another stage can inherit them or wait for EOF. */
 static void
 discard_pipeline_streams(void)
 {
-	struct pipeline_producer pending = { .previous_output = pipeline_stdout };
-	ios_activateChildStreams(&pending.input, &pending.output, &pending.error);
-	if (pending.input)
-		fclose(thread_stdin);
-	finish_pipeline_producer(&pending);
+	FILE *borrowed_stdin = thread_stdin;
+	FILE *borrowed_stdout = thread_stdout;
+	FILE *borrowed_stderr = thread_stderr;
+	FILE *input = NULL, *output = NULL, *error = NULL;
+
+	ios_activateChildStreams(&input, &output, &error);
+	restore_command_streams(input, output, error,
+				borrowed_stdin, borrowed_stdout, borrowed_stderr);
 }
 
 /* Inline stages share the interpreter but unwind their shell state before

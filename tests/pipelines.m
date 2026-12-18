@@ -34,6 +34,11 @@ int pipeline_first_main(int argc, char **argv) {
     char *line = NULL;
     size_t capacity = 0;
     ssize_t length = getline(&line, &capacity, thread_stdin);
+    if (argc == 2 && !strcmp(argv[1], "eof") &&
+        (fgetc(thread_stdin) != EOF || !feof(thread_stdin))) {
+        free(line);
+        return 8;
+    }
     int status = length > 0 && fwrite(line, 1, length, thread_stdout) == (size_t)length ? 0 : 1;
     free(line);
     if (!status && argc == 2 && !strcmp(argv[1], "seven")) return 7;
@@ -165,11 +170,20 @@ int main(int argc, char **argv) {
         bool execMiddleRedirect = !strcmp(argv[2], "pipeline-exec-middle-redirect");
         bool execProducerMissing = !strcmp(argv[2], "pipeline-exec-producer-missing");
         bool execConsumerMissing = !strcmp(argv[2], "pipeline-exec-consumer-missing");
-        bool descriptorCase = needsInputFiles || fileExec || pipeExec || closedDup || execDirectRedirect ||
+        bool emptyEval = !strcmp(argv[2], "pipeline-empty-eval");
+        bool emptyEvalMiddle = !strcmp(argv[2], "pipeline-empty-eval-middle");
+        bool descriptorCase = emptyEval || emptyEvalMiddle || needsInputFiles || fileExec || pipeExec || closedDup || execDirectRedirect ||
             pipelineDup || subshellOutput || substituteChild || substituteExit || substituteError ||
             directExecZero || directExecSeven || !strncmp(argv[2], "pipeline-exec-", 14) ||
             !strcmp(argv[2], "closed-stdout");
-        if (!strcmp(argv[2], "pipeline-exec-prefix")) {
+        if (emptyEval) {
+            script = "printf x | eval '' 2>&1";
+            expected = "";
+        } else if (emptyEvalMiddle) {
+            script = "printf x | eval '' 2>&1 | first-line eof";
+            expected = "";
+            expectedStatus = 1;
+        } else if (!strcmp(argv[2], "pipeline-exec-prefix")) {
             script = "FOO=outer; FOO=inner exec envprobe | first-line; printf '%s:%s:tail\\n' \"$?\" \"$FOO\"";
             expected = "inner\n0:outer:tail\n";
         } else if (producerScope) {
@@ -319,7 +333,7 @@ int main(int argc, char **argv) {
             // Autoconf builds its variable cache with a case between two
             // pipes. Its selector inspects a subshell's combined output.
             script = "(printf 'value\\n') 2>&1 | "
-                     "case \"$( (printf select) 2>&1 )\" in select) first-line ;; esac | first-line";
+                     "case \"$( (printf select) 2>&1 )\" in select) first-line eof ;; esac | first-line eof";
             expected = "value\n";
         } else if (!strcmp(argv[2], "early-reader")) {
             script = "{ while :; do printf 'x\\n'; done; } | first-line";
