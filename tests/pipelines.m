@@ -256,8 +256,10 @@ int main(int argc, char **argv) {
                      "printf 'pipe\\n' | { exec first-line; } || exit 3; "
                      "printf 'pipe\\n' | exec first-line || exit 4; "
                      "printf 'pipe\\n' | { exec <\"$PATH/inner\"; exec first-line; } || exit 5; "
+                     "printf 'pipe\\n' | { exec <\"$PATH/inner\"; first-line; } || exit 6; "
+                     "printf 'pipe\\n' | { exec <\"$PATH/inner\"; first-line <\"$PATH/outer\"; } || exit 7; "
                      "first-line";
-            expected = "pipe\npipe\ninner\nouter\n";
+            expected = "pipe\npipe\ninner\ninner\nouter\nouter\n";
         } else if (execConsumerStdin) {
             script = "printf x | exec </dev/null; status=$?; "
                      "read -r line && printf '%s:%s:tail\\n' \"$status\" \"$line\"";

@@ -1625,7 +1625,8 @@ evalcommand(union node *cmd, int flags)
 	preverrout.stream = thread_stdout;
 	if (execcmd && argc == 1)
 		redir_flags |= REDIR_EXEC_STDIN;
-	if (pipeline_exec)
+	/* Deferred commands skip socket_eval_input's persistent stdin wrapper. */
+	if (pipeline_exec || ((flags & EV_NOFORK) && cmdentry.cmdtype != CMDBUILTIN))
 		redir_flags |= REDIR_PIPE_EXEC;
 	argv_0 = NULL;
 #endif
