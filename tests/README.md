@@ -26,7 +26,7 @@ Return to the repository root, copy the prerequisite's `Resources/commandDiction
 
 ```sh
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -isysroot "$simulator_sdk" -fobjc-arc -Wall -Wextra -Wno-unused-parameter -F .build/probe/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/pipelines.m -o .build/probe/pipelines
-for scenario in group compound-stdin early-reader heredoc heredoc-512 heredoc-513 subshell-next subshell-status subshell-exec-stdin closed-stdout wasm-producer-eof wasm-producer-fails wasm-consumer-skips pipeline-environment pipeline-error-unwind pipeline-error-next pipeline-error-missing pipeline-error-middle pipeline-error-both pipeline-error-input-redirect command-consumer unset-semantics unset-environment; do
+for scenario in group compound-stdin early-reader heredoc heredoc-512 heredoc-513 subshell-next subshell-status subshell-exec-stdin substitution-exec-stdin compound-exec-stdin closed-stdout wasm-producer-eof wasm-producer-fails wasm-consumer-skips pipeline-environment pipeline-error-unwind pipeline-error-next pipeline-error-missing pipeline-error-middle pipeline-error-both pipeline-error-input-redirect command-consumer unset-semantics unset-environment; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/pipelines" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```
@@ -34,6 +34,8 @@ done
 With an ios_system framework exporting `ios_exchangeChildStreams`, repeat the loop for `nested-case`. The middle stage expands a command substitution before choosing a reader. Only the producer's line should reach the final reader.
 
 `subshell-exec-stdin` binds distinct files with `exec` in the caller and an inline subshell. It expects `inner` followed by `outer`, each on its own line. `closed-stdout` expects `printf hidden >&-` to return 1, emit no caller output, and leave the next commands able to write. Both cases check the final Dash status, exact caller stdout and open descriptor counts.
+
+`substitution-exec-stdin` verifies that an `exec` inside a command substitution preserves the caller input, including a substitution expanded between redirects in the same `exec` command. `compound-exec-stdin` verifies that `exec` inside a group supersedes the group input until group exit, then restores caller input. Both check exact stdout, status and descriptor counts.
 
 `pipeline-error-missing` requires a diagnostic and status 127 from a missing reader, then runs another pipeline in the same shell. `pipeline-error-middle` requires the final reader to see EOF and return 1 even when the producer succeeds. `pipeline-error-both` requires status 127 from a missing reader even when the producer rejects an invalid export. All three check open descriptors and foreground restoration.
 

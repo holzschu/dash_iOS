@@ -45,6 +45,7 @@
 #include <stdio.h>
 #define REDIR_EXEC_STDIN 04	/* retain stdin for exec without a command */
 FILE *open_exec_stdin(void);
+void use_redirected_stdin(void);
 void pushsubshellredir(void);
 void close_shell_redirs(void *);
 #endif

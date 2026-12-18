@@ -601,6 +601,14 @@ popredir(int drop)
 }
 
 #if TARGET_OS_IPHONE
+void
+use_redirected_stdin(void)
+{
+	/* The group stream is now inherited input. An exec inside the group
+	 * can replace it until the group's frame restores the caller binding. */
+	replace_shell_fd(redirlist, 0, INHERITED);
+}
+
 static int
 read_closed_stdin(void *cookie, char *buf, int size)
 {
@@ -797,12 +805,13 @@ void
 pushsubshellredir(void)
 {
 	push_redir_frame();
-	/* exec can discard its own undo frame. Hold independent copies of
-	 * the caller's descriptors for the lifetime of the inline subshell. */
+	/* exec can discard its own undo frame. Work on copies so an
+	 * enclosing redirect can keep using its original descriptor numbers. */
 	for (int fd = 0; fd < 10; fd++) {
 		int original = shell_fds[fd];
+		int working = original < 0 ? original : copy_redir_fd(fd, original);
 
-		redirlist->renamed[fd] = original < 0 ? original : copy_redir_fd(fd, original);
+		replace_shell_fd(redirlist, fd, working);
 	}
 }
 #endif

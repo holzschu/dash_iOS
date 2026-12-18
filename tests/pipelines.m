@@ -132,12 +132,29 @@ int main(int argc, char **argv) {
         char hereScript[640], hereExpected[544];
         int expectedStatus = 0;
         bool inputRedirectError = !strcmp(argv[2], "pipeline-error-input-redirect");
-        bool descriptorCase = !strcmp(argv[2], "subshell-exec-stdin") || !strcmp(argv[2], "closed-stdout");
-        if (!strcmp(argv[2], "subshell-exec-stdin")) {
+        bool subshellExec = !strcmp(argv[2], "subshell-exec-stdin");
+        bool substitutionExec = !strcmp(argv[2], "substitution-exec-stdin");
+        bool compoundExec = !strcmp(argv[2], "compound-exec-stdin");
+        bool needsInputFiles = subshellExec || substitutionExec || compoundExec;
+        bool descriptorCase = needsInputFiles || !strcmp(argv[2], "closed-stdout");
+        if (subshellExec) {
             script = "exec <\"$PATH/outer\" || exit 3; "
                      "(exec <\"$PATH/inner\" || exit 4; read -r line && printf '%s\\n' \"$line\") || exit 5; "
                      "read -r line && printf '%s\\n' \"$line\"";
             expected = "inner\nouter\n";
+        } else if (substitutionExec) {
+            script = "exec <\"$PATH/outer\" || exit 3; "
+                     "captured=$(exec <\"$PATH/inner\" && read -r line && printf %s \"$line\") || exit 4; "
+                     "printf '%s\\n' \"$captured\"; read -r line && printf '%s\\n' \"$line\" || exit 5\n"
+                     "exec <\"$PATH/outer\" 7<<EOF 8<&0\n"
+                     "$(exec <\"$PATH/inner\"; printf heredoc)\n"
+                     "EOF\n"
+                     "read -r line <&8 && printf '%s\\n' \"$line\"";
+            expected = "inner\nouter\nouter\n";
+        } else if (compoundExec) {
+            script = "{ exec <\"$PATH/inner\" && read -r line && printf '%s\\n' \"$line\"; } <\"$PATH/outer\" || exit 3; "
+                     "read -r line && printf '%s\\n' \"$line\"";
+            expected = "inner\ncaller input\n";
         } else if (!strcmp(argv[2], "closed-stdout")) {
             script = "printf hidden >&-; printf 'status=%s\\n' \"$?\"; printf 'visible\\n'";
             expected = "status=1\nvisible\n";
@@ -236,7 +253,7 @@ int main(int argc, char **argv) {
         marker = fopen(markerPath, "w");
         if (!marker || fclose(marker) || chmod(markerPath, 0755)) return 2;
         char outerPath[PATH_MAX], innerPath[PATH_MAX];
-        if (!strcmp(argv[2], "subshell-exec-stdin")) {
+        if (needsInputFiles) {
             snprintf(outerPath, sizeof outerPath, "%s/outer", markerDirectory);
             snprintf(innerPath, sizeof innerPath, "%s/inner", markerDirectory);
             FILE *outer = fopen(outerPath, "w"), *inner = fopen(innerPath, "w");
@@ -246,7 +263,7 @@ int main(int argc, char **argv) {
         ios_setenv("PATH", markerDirectory, 1);
         FILE *input = tmpfile(), *output = tmpfile(), *error = tmpfile();
         if (!input || !output || !error) return 2;
-        if (inputRedirectError) {
+        if (inputRedirectError || compoundExec) {
             if (fputs("caller input\n", input) == EOF) return 2;
             rewind(input);
         }
@@ -314,7 +331,7 @@ int main(int argc, char **argv) {
         unlink(markerPath);
         snprintf(markerPath, sizeof(markerPath), "%s/first-line", markerDirectory);
         unlink(markerPath);
-        if (!strcmp(argv[2], "subshell-exec-stdin")) {
+        if (needsInputFiles) {
             unlink(outerPath);
             unlink(innerPath);
         }

@@ -305,7 +305,7 @@ socket_eval_input(int (*evaluate)(union node *, int), union node *n, int flags)
 	unsigned background;
 	int error, raised, status;
 
-	if (!compound_redirects_input && n->type == NCMD && !(flags & EV_NOFORK)) {
+	if (n->type == NCMD && !(flags & EV_NOFORK)) {
 		FILE *stream = open_exec_stdin();
 
 		if (stream)
@@ -428,8 +428,10 @@ eval_compound_redirection(union node *n, int flags, struct compound_redirection 
 			/* The whole group owns the streams; native children borrow them. */
 			ios_activateChildStreams(&redirect->input, &redirect->output, &redirect->error);
 			redirect->activated = 1;
-			if (redirect->input)
+			if (redirect->input) {
+				use_redirected_stdin();
 				compound_redirects_input = 1;
+			}
 			if (redirect->input || redirect->output || redirect->error) {
 				int error = ashell_register_owned_streams(thread_stdin, thread_stdout,
 									thread_stderr, &redirect->registration);
@@ -1156,6 +1158,7 @@ evalbackcmd(union node *n, struct backcmd *result)
 	close(pip[1]);
 #else
 	jp = NULL;
+	struct redirtab *redir_stop = pushredir(NULL);
 	FILE *old_stdout = thread_stdout;
 	FILE *capture = fdopen(pip[1], "w");
 	void *registration = NULL;
@@ -1185,6 +1188,7 @@ evalbackcmd(union node *n, struct backcmd *result)
 	raised = setjmp(jmploc.loc);
 	if (!raised) {
 		handler = &jmploc;
+		pushsubshellredir();
 		pushlocalvars(1);
 		mklocal("PWD", 0);
 		mklocal("OLDPWD", 0);
@@ -1201,6 +1205,7 @@ evalbackcmd(union node *n, struct backcmd *result)
 	}
 	ashell_unregister_owned_streams(&registration);
 	fclose(capture);
+	unwindredir(redir_stop);
 	unwindlocalvars(localvar_stop);
 	if (popdir()) {
 		close(pip[0]);
