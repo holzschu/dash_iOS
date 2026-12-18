@@ -1162,6 +1162,7 @@ evalbackcmd(union node *n, struct backcmd *result)
 	close(pip[1]);
 #else
 	jp = NULL;
+	struct parsefile *file_stop = parsefile;
 	struct redirtab *redir_stop = pushredir(NULL);
 	FILE *old_stdout = thread_stdout;
 	FILE *capture = fdopen(pip[1], "w");
@@ -1199,8 +1200,14 @@ evalbackcmd(union node *n, struct backcmd *result)
 		ifsfree();
 		/* A short capture may be consumed without a subsequent job wait. */
 		back_exitstatus = evaltree(n, 0);
-		flushall();
+	} else if (exception == EXEND) {
+		/* exec ended the substitution, so its status and capture belong
+		 * to the caller's expansion. Other exceptions still propagate. */
+		back_exitstatus = exitstatus;
+		raised = 0;
 	}
+	if (!raised)
+		flushall();
 	thread_stdout = old_stdout;
 	handler = savehandler;
 	if (exchange) {
@@ -1210,6 +1217,7 @@ evalbackcmd(union node *n, struct backcmd *result)
 	ashell_unregister_owned_streams(&registration);
 	fclose(capture);
 	unwindredir(redir_stop);
+	unwindfiles(file_stop);
 	unwindlocalvars(localvar_stop);
 	if (popdir()) {
 		close(pip[0]);

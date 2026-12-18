@@ -40,6 +40,10 @@ int pipeline_first_main(int argc, char **argv) {
 }
 
 int pipeline_envprobe_main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "zero") || !strcmp(argv[1], "seven"))) {
+        fputs("ok", thread_stdout);
+        return !strcmp(argv[1], "seven") ? 7 : 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "valid")) {
         char **env = environmentVariables(ios_currentPid());
         for (; env && *env; env++) {
@@ -143,9 +147,22 @@ int main(int argc, char **argv) {
         bool pipelineDup = !strcmp(argv[2], "pipeline-dup-stdin");
         bool subshellOutputExit = !strcmp(argv[2], "subshell-output-exit");
         bool subshellOutput = subshellOutputExit || !strcmp(argv[2], "subshell-output");
+        bool substituteChild = !strcmp(argv[2], "substitute-child");
+        bool substituteExit = !strcmp(argv[2], "substitute-exit");
+        bool substituteError = !strcmp(argv[2], "substitute-error");
         bool descriptorCase = needsInputFiles || fileExec || pipeExec || closedDup ||
-            pipelineDup || subshellOutput || !strcmp(argv[2], "closed-stdout");
-        if (pipelineDup) {
+            pipelineDup || subshellOutput || substituteChild || substituteExit || substituteError ||
+            !strcmp(argv[2], "closed-stdout");
+        if (substituteChild || substituteExit) {
+            script = substituteExit ?
+                "value=$(eval 'exec envprobe seven; printf unreachable')\nprintf '<%s>:%s\\n' \"$value\" \"$?\"" :
+                "value=$(exec envprobe zero; printf unreachable); printf '<%s>:%s\\n' \"$value\" \"$?\"";
+            expected = substituteExit ? "<ok>:7\n" : "<ok>:0\n";
+        } else if (substituteError) {
+            script = "value=$(export 1bad=value)\nprintf unreachable";
+            expected = "";
+            expectedStatus = 2;
+        } else if (pipelineDup) {
             script = "printf 'pipe\\n' | first-line 3<&0 <&3 || exit 3; "
                      "read -r line && printf '%s\\n' \"$line\"";
             expected = "pipe\ncaller input\n";
@@ -347,6 +364,14 @@ int main(int argc, char **argv) {
                     contents.length ? (const char *)contents.bytes : "");
             passed = passed && exact;
             if (unlink(path.fileSystemRepresentation)) passed = NO;
+        }
+        if (substituteChild || substituteExit || substituteError) {
+            rewind(error);
+            char diagnostic[512] = {0};
+            size_t diagnosticLength = fread(diagnostic, 1, sizeof diagnostic - 1, error);
+            if (diagnosticLength)
+                dprintf(STDERR_FILENO, "Exec substitution diagnostic: [%s]\n", diagnostic);
+            passed = passed && (substituteError ? strstr(diagnostic, "1bad") != NULL : diagnosticLength == 0);
         }
         if (closedDup) {
             rewind(error);
