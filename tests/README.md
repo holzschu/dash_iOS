@@ -31,6 +31,8 @@ for scenario in group early-reader heredoc heredoc-512 heredoc-513 subshell-next
 done
 ```
 
+With an ios_system framework exporting `ios_exchangeChildStreams`, repeat the loop for `nested-case`. The middle stage expands a command substitution before choosing a reader. Only the producer's line should reach the final reader.
+
 `pipeline-error-missing` requires a diagnostic and status 127 from a missing reader, then runs another pipeline in the same shell. `pipeline-error-middle` requires the final reader to see EOF and return 1 even when the producer succeeds. `pipeline-error-both` requires status 127 from a missing reader even when the producer rejects an invalid export. All three check open descriptors and foreground restoration.
 
 `pipeline-error-input-redirect` runs an external producer with a missing input file and appends the reader's output to a scratch file. It requires the missing-input diagnostic, an empty append file, and the reader's EOF status 1. The shell then runs another pipeline and reads the caller's stdin. The probe expects status 0, 25 stdout bytes, unchanged descriptor counts, and restored foreground state within the five-second alarm.

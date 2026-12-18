@@ -1174,6 +1174,12 @@ evalbackcmd(union node *n, struct backcmd *result)
 	}
 	struct localvar_list *localvar_stop = pushlocalvars(0);
 	pushdir();
+	/* In a pipeline such as "producer | case $(...) in ...", the
+	 * pending endpoints belong to the selected command, not the capture. */
+	void (*exchange)(FILE **) = dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams");
+	FILE *pending[3] = {NULL, NULL, NULL};
+	if (exchange)
+		exchange(pending);
 	thread_stdout = capture;
 	raised = setjmp(jmploc.loc);
 	if (!raised) {
@@ -1188,6 +1194,10 @@ evalbackcmd(union node *n, struct backcmd *result)
 	}
 	thread_stdout = old_stdout;
 	handler = savehandler;
+	if (exchange) {
+		discard_pipeline_streams();
+		exchange(pending);
+	}
 	ashell_unregister_owned_streams(&registration);
 	fclose(capture);
 	unwindlocalvars(localvar_stop);

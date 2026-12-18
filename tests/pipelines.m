@@ -135,6 +135,12 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[2], "group")) {
             script = "{ printf 'one\\n'; printf 'two\\n'; } | first-line";
             expected = "one\n";
+        } else if (!strcmp(argv[2], "nested-case")) {
+            // Autoconf builds its variable cache with a case between two
+            // pipes. Its selector inspects a subshell's combined output.
+            script = "(printf 'value\\n') 2>&1 | "
+                     "case \"$( (printf select) 2>&1 )\" in select) first-line ;; esac | first-line";
+            expected = "value\n";
         } else if (!strcmp(argv[2], "early-reader")) {
             script = "{ while :; do printf 'x\\n'; done; } | first-line";
             expected = "x\n";
