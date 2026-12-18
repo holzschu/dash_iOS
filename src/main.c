@@ -61,6 +61,7 @@
 #include "cd.h"
 #if TARGET_OS_IPHONE
 #include "ios_error.h"
+#include "redir.h"
 extern int suppressint;
 #endif
 
@@ -82,6 +83,23 @@ STATIC char *find_dot_file(char *);
 static int cmdloop(int);
 int main(int, char **);
 
+#if TARGET_OS_IPHONE
+static int dash_main(int, char **);
+
+int
+main(int argc, char **argv)
+{
+	int status;
+
+	pthread_cleanup_push(close_shell_redirs, NULL);
+	pthread_cleanup_push(unwinddirs, NULL);
+	status = dash_main(argc, argv);
+	pthread_cleanup_pop(0);
+	pthread_cleanup_pop(1);
+	return status;
+}
+#endif
+
 /*
  * Main routine.  We initialize things, parse the arguments, execute
  * profiles if we're a login shell, and then call cmdloop to execute
@@ -90,8 +108,13 @@ int main(int, char **);
  * is used to figure out how far we had gotten.
  */
 
+#if TARGET_OS_IPHONE
+static int
+dash_main(int argc, char **argv)
+#else
 int
 main(int argc, char **argv)
+#endif
 {
 	char *shinit;
 	volatile int state;

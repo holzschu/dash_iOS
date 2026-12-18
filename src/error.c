@@ -153,7 +153,9 @@ exvwarning2(const char *msg, va_list ap)
 		fmt = "%s: %d: %s: ";
 	outfmt(errs, fmt, name, errlinno, commandname);
 	doformat(errs, msg, ap);
-#if FLUSHERR
+#if TARGET_OS_IPHONE
+	outfmt(errs, "\n");
+#elif FLUSHERR
 	outc('\n', errs);
 #else
 	outcslow('\n', errs);

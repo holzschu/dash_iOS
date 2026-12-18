@@ -72,8 +72,9 @@
 extern int ashell_register_owned_streams(FILE *, FILE *, FILE *, void **);
 extern void ashell_unregister_owned_streams(void **);
 #define EV_NOFORK 4 /* don't wait after starting a command -- required for pipes */
+#define EV_PIPE_EXEC 8 /* an exec can replace this deferred pipeline stage */
 #include <fcntl.h>
-extern void	setpwd(const char *, int);
+#include "cd.h"
 #define EXPIPE 5 /* End only the inline producer after its pipe loses the reader. */
 static FILE *pipeline_stdout;
 static volatile struct pipeline_job {
@@ -135,6 +136,9 @@ STATIC int evalfun(struct funcnode *, int, char **, int);
 STATIC void prehash(union node *);
 STATIC int eprintlist(struct output *, struct strlist *, int);
 STATIC int bltincmd(int, char **);
+#if TARGET_OS_IPHONE
+static void restore_command_streams(FILE *, FILE *, FILE *, FILE *, FILE *, FILE *);
+#endif
 
 
 STATIC const struct builtincmd bltin = {
@@ -142,6 +146,14 @@ STATIC const struct builtincmd bltin = {
 	.builtin = bltincmd,
 	.flags = BUILTIN_REGULAR,
 };
+
+
+#if !TARGET_OS_IPHONE
+#define EV_PIPE_EXEC 0
+#endif
+
+/* Flags inherited by evaluation in the same shell context. */
+#define EV_CONTEXT (EV_TESTED | EV_PIPE_EXEC)
 
 
 /*
@@ -188,7 +200,7 @@ static int evalcmd(int argc, char **argv, int flags)
                         STPUTC('\0', concat);
                         p = grabstackstr(concat);
                 }
-                return evalstring(p, flags & EV_TESTED);
+                return evalstring(p, flags & EV_CONTEXT);
         }
         return 0;
 }
@@ -239,6 +251,63 @@ evalstring(char *s, int flags)
  * dylib in dyld and break the stock unload/reset between invocations.
  */
 static unsigned socket_background_input;
+static int compound_redirects_input;
+static unsigned local_stream_scopes;
+
+struct exec_input {
+	FILE *previous;
+	FILE *stream;
+	void *registration;
+};
+
+static void
+restore_exec_input(void *argument)
+{
+	struct exec_input *input = argument;
+
+	thread_stdin = input->previous;
+	local_stream_scopes--;
+	ashell_unregister_owned_streams(&input->registration);
+	fclose(input->stream);
+}
+
+/* Scope the exec input to one command. A temporary redirect can still
+ * replace it, and native children must finish before we close the stream.
+ */
+static int
+eval_exec_input(int (*evaluate)(union node *, int), union node *n, int flags,
+		FILE *stream)
+{
+	struct exec_input input = { .previous = thread_stdin, .stream = stream };
+	struct jmploc frame;
+	struct jmploc *saved_handler = handler;
+	int raised, status;
+	int error, cancelstate;
+
+	error = ashell_register_owned_streams(stream, stream, stream, &input.registration);
+	if (error) {
+		fclose(stream);
+		sh_error("cannot keep exec input open: %s", strerror(error));
+	}
+	local_stream_scopes++;
+	pthread_cleanup_push(restore_exec_input, &input);
+	thread_stdin = stream;
+	raised = setjmp(frame.loc);
+	if (!raised) {
+		handler = &frame;
+		status = evaluate(n, flags);
+	}
+	handler = saved_handler;
+	/* Unregister can wait for borrowers. Keep cleanup armed across the
+	 * wait, then close the stream before accepting another cancellation. */
+	ashell_unregister_owned_streams(&input.registration);
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+	pthread_cleanup_pop(1);
+	pthread_setcancelstate(cancelstate, NULL);
+	if (raised)
+		longjmp(saved_handler->loc, raised);
+	return status;
+}
 
 static int
 socket_eval_input(int (*evaluate)(union node *, int), union node *n, int flags)
@@ -253,7 +322,14 @@ socket_eval_input(int (*evaluate)(union node *, int), union node *n, int flags)
 	unsigned background;
 	int error, raised, status;
 
-	if (!socket_input || strcmp(socket_input, "1"))
+	if (n->type == NCMD && !(flags & EV_NOFORK)) {
+		FILE *stream = open_exec_stdin();
+
+		if (stream)
+			return eval_exec_input(evaluate, n, flags, stream);
+	}
+
+	if (compound_redirects_input || !socket_input || strcmp(socket_input, "1"))
 		return evaluate(n, flags);
 	begin = dlsym(RTLD_DEFAULT, "ashell_pane_begin_foreground_input");
 	finish = dlsym(RTLD_DEFAULT, "ashell_pane_end_foreground_input");
@@ -264,7 +340,7 @@ socket_eval_input(int (*evaluate)(union node *, int), union node *n, int flags)
 	if (n->type == NBACKGND || (n->type == NPIPE && n->npipe.backgnd))
 		socket_background_input++;
 	saved_input = thread_stdin;
-	if (!socket_background_input && !(flags & EV_NOFORK) &&
+	if (!socket_background_input && !(flags & (EV_NOFORK | EV_PIPE_EXEC)) &&
 	    (n->type == NCMD || n->type == NPIPE)) {
 		error = begin(&thread_stdin, &lease);
 		if (error) {
@@ -309,20 +385,171 @@ socket_foreground_pid(int pid)
 	return exchange ? exchange(pid) : 0;
 }
 
-static void
+static int
 socket_exec_command(char **argv, char **envp)
 {
 	int pid = ios_fork();
 	const char *name = strrchr(argv[0], '/');
 	int previous;
+	int status;
+
 	name = name ? name + 1 : argv[0];
 	previous = socket_foreground_pid(!strcmp(name, "dash") || !strcmp(name, "sh") ? -pid : pid);
-	if (envp)
-		ios_execve(argv[0], argv, envp);
-	else
-		ios_execv(argv[0], argv);
-	pipeline_waitpid(pid);
+	ios_execve(argv[0], argv, envp);
+	status = pipeline_waitpid(pid);
 	socket_foreground_pid(previous);
+	return status;
+}
+
+static void
+pipeline_exec_command(char **argv, char **envp)
+{
+	/* ios_fork holds the PID lock until exec registers the command.
+	 * A missing reader must never reserve a PID. */
+	if (pipeline_job && pipeline_job->pid < 0) {
+		pipeline_job->pid = ios_fork();
+		pipeline_job->previous = socket_foreground_pid(pipeline_job->pid);
+	}
+	ios_execve(argv[0], argv, envp);
+}
+
+/* A local registration waits for borrowers when its scope ends. Give
+ * the deferred child its own streams so the stage can unwind before the
+ * producer starts. Activate command-specific redirects before copying. */
+static int
+stage_deferred_exec_streams(void)
+{
+	FILE *borrowed_stdin = thread_stdin;
+	FILE *borrowed_stdout = thread_stdout;
+	FILE *borrowed_stderr = thread_stderr;
+	FILE *input = NULL, *output = NULL, *error = NULL;
+	FILE *closed_input = NULL;
+	void (*exchange)(FILE **);
+	int copies[3];
+	int fd, first = 0, result = 0;
+
+	ios_activateChildStreams(&input, &output, &error);
+	exchange = input && fileno(thread_stdin) < 0 ?
+		dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams") : NULL;
+	if (exchange) {
+		/* The pending closed FILE already belongs to the deferred child. */
+		closed_input = thread_stdin;
+		thread_stdin = input;
+		input = NULL;
+		first = 1;
+	}
+	FILE *streams[] = { thread_stdin, thread_stdout, thread_stderr };
+	for (fd = first; fd < 3; fd++) {
+		copies[fd] = fcntl(fileno(streams[fd]), F_DUPFD_CLOEXEC, 10);
+		if (copies[fd] < 0) {
+			result = errno;
+			break;
+		}
+	}
+	restore_command_streams(input, output, error,
+				borrowed_stdin, borrowed_stdout, borrowed_stderr);
+
+	for (int i = first; i < fd; i++) {
+		if (!result && ios_dup2(copies[i], i) < 0)
+			result = errno;
+		if (result)
+			close(copies[i]);
+	}
+	if (closed_input) {
+		if (result)
+			fclose(closed_input);
+		else
+			stage_child_input(exchange, closed_input);
+	}
+	return result;
+}
+
+struct compound_redirection {
+	FILE *input, *output, *error;
+	FILE *borrowed_stdin, *borrowed_stdout, *borrowed_stderr;
+	void *registration;
+	int activated;
+	int previous_input_redirect;
+};
+
+static void
+finish_compound_redirection(void *argument)
+{
+	struct compound_redirection *redirect = argument;
+
+	/* Setup may have staged one stream before a later redirect failed. */
+	if (!redirect->activated)
+		ios_activateChildStreams(&redirect->input, &redirect->output, &redirect->error);
+	if (redirect->registration) {
+		local_stream_scopes--;
+		ashell_unregister_owned_streams(&redirect->registration);
+	}
+	restore_command_streams(redirect->input, redirect->output, redirect->error,
+				redirect->borrowed_stdin, redirect->borrowed_stdout, redirect->borrowed_stderr);
+	compound_redirects_input = redirect->previous_input_redirect;
+}
+
+static int
+eval_compound_redirection(union node *body, union node *redirs, int flags,
+			  struct compound_redirection *redirect)
+{
+	struct jmploc frame;
+	struct jmploc *saved_handler = handler;
+	struct redirtab *redir_stop = pushredir(redirs);
+	int raised, status = 0, saveint, cancelstate;
+	int redir_flags = REDIR_PUSH;
+
+	if (!(flags & EV_NOFORK))
+		redir_flags |= REDIR_USE_EXEC_STDIN;
+	redirect->borrowed_stdin = thread_stdin;
+	redirect->borrowed_stdout = thread_stdout;
+	redirect->borrowed_stderr = thread_stderr;
+	redirect->previous_input_redirect = compound_redirects_input;
+	SAVEINT(saveint);
+	pthread_cleanup_push(finish_compound_redirection, redirect);
+	raised = setjmp(frame.loc);
+	if (!raised) {
+		handler = &frame;
+		status = redirectsafe(redirs, redir_flags);
+		if (!status) {
+			/* The whole group owns the streams; native children borrow them. */
+			ios_activateChildStreams(&redirect->input, &redirect->output, &redirect->error);
+			redirect->activated = 1;
+			if (redirect->input) {
+				/* A deferred exec gets a new FILE on the same descriptor.
+				 * Keep unread pipe bytes out of this scope's stdio buffer. */
+				if ((flags & EV_PIPE_EXEC) && lseek(fileno(thread_stdin), 0, SEEK_CUR) < 0 &&
+				    setvbuf(thread_stdin, NULL, _IONBF, 0) != 0)
+					sh_error("cannot disable buffering on compound input");
+				use_redirected_stdin();
+				compound_redirects_input = 1;
+			}
+			if (redirect->input || redirect->output || redirect->error) {
+				int error = ashell_register_owned_streams(thread_stdin, thread_stdout,
+									thread_stderr, &redirect->registration);
+				if (error)
+					sh_error("cannot keep compound redirections open: %s", strerror(error));
+				local_stream_scopes++;
+			}
+			/* In a bare list the final native reader must be dispatched
+			 * before the producer, just like a single-command stage. */
+			status = evaltree(body, redirs ? flags & EV_CONTEXT : flags);
+		}
+	}
+	INTOFF;
+	unwindredir(redir_stop);
+	handler = saved_handler;
+	if (redirect->registration) {
+		ashell_unregister_owned_streams(&redirect->registration);
+		local_stream_scopes--;
+	}
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+	pthread_cleanup_pop(1);
+	pthread_setcancelstate(cancelstate, NULL);
+	RESTOREINT(saveint);
+	if (raised)
+		longjmp(saved_handler->loc, raised);
+	return status;
 }
 #endif
 
@@ -372,18 +599,22 @@ evaltree(union node *n, int flags)
 		break;
 #endif
 	case NNOT:
-		status = !evaltree(n->nnot.com, EV_TESTED);
+		status = !evaltree(n->nnot.com, EV_TESTED | (flags & EV_PIPE_EXEC));
 		goto setstatus;
 	case NREDIR:
 		errlinno = lineno = n->nredir.linno;
 		if (funcline)
 			lineno -= funcline - 1;
 		expredir(n->nredir.redirect);
+#if TARGET_OS_IPHONE
+		status = eval_compound_redirection(n->nredir.n, n->nredir.redirect, flags, &(struct compound_redirection){0});
+#else
 		pushredir(n->nredir.redirect);
 		status = redirectsafe(n->nredir.redirect, REDIR_PUSH) ?:
 			 evaltree(n->nredir.n, flags & EV_TESTED);
 		if (n->nredir.redirect)
 			popredir(0);
+#endif
 		goto setstatus;
 	case NCMD:
 		evalfn = evalcommand;
@@ -416,12 +647,9 @@ checkexit:
 #if NOR + 1 != NSEMI
 #error NOR + 1 != NSEMI
 #endif
-		// TODO for iOS: when multiple commands are grouped together, only the first one is redirected
-		// This is where we should act to change that. It's not easy, though.
-		// Activating child_stream is not enough because something closes child_streams.
 		isor = n->type - NAND;
 		status = evaltree(n->nbinary.ch1,
-				  (flags | ((isor >> 1) - 1)) & EV_TESTED);
+				  (flags | ((isor >> 1) - 1)) & EV_CONTEXT);
 		if ((!status) == isor || evalskip)
 			break;
 		n = n->nbinary.ch2;
@@ -436,7 +664,7 @@ calleval:
 		status = evalfn(n, flags);
 		goto setstatus;
 	case NIF:
-		status = evaltree(n->nif.test, EV_TESTED);
+		status = evaltree(n->nif.test, EV_TESTED | (flags & EV_PIPE_EXEC));
 		if (evalskip)
 			break;
 		if (!status) {
@@ -515,11 +743,11 @@ evalloop(union node *n, int flags)
 
 	loopnest++;
 	status = 0;
-	flags &= EV_TESTED;
+	flags &= EV_CONTEXT;
 	do {
 		int i;
 
-		i = evaltree(n->nbinary.ch1, EV_TESTED);
+		i = evaltree(n->nbinary.ch1, EV_TESTED | (flags & EV_PIPE_EXEC));
 		skip = skiploop();
 		if (skip == SKIPFUNC)
 			status = i;
@@ -559,7 +787,7 @@ evalfor(union node *n, int flags)
 
 	status = 0;
 	loopnest++;
-	flags &= EV_TESTED;
+	flags &= EV_CONTEXT;
 	for (sp = arglist.list ; sp ; sp = sp->next) {
 		setvar(n->nfor.var, sp->text, 0);
 		status = evaltree(n->nfor.body, flags);
@@ -608,6 +836,22 @@ out:
 
 
 
+#if TARGET_OS_IPHONE
+static struct shparam
+copy_shell_params(void)
+{
+	struct shparam params = shellparam;
+
+	/* shift edits the vector and may free its strings if it owns them. */
+	params.p = stalloc((params.nparam + 1) * sizeof *params.p);
+	for (int i = 0; i < params.nparam; i++)
+		params.p[i] = shellparam.p[i];
+	params.p[params.nparam] = NULL;
+	params.malloc = 0;
+	return params;
+}
+#endif
+
 /*
  * Kick off a subshell to evaluate a tree.
  */
@@ -629,9 +873,10 @@ evalsubshell(union node *n, int flags)
 	struct jmploc jmploc;
 	struct jmploc *savehandler = handler;
 	struct stackmark smark;
+	struct shparam saveparam = shellparam;
 	struct parsefile *file_stop = parsefile;
 	struct localvar_list *localvar_stop = pushlocalvars(0);
-	struct redirtab *redir_stop = pushredir(n->nredir.redirect);
+	struct redirtab *redir_stop = pushredir(NULL);
 	int savesavestatus = savestatus;
 	int saveevalskip = evalskip;
 	int saveloopnest = loopnest;
@@ -640,25 +885,35 @@ evalsubshell(union node *n, int flags)
 
 	SAVEINT(saveint);
 	setstackmark(&smark);
+	shellparam = copy_shell_params();
+	pushdir();
 	if ((e = setjmp(jmploc.loc))) {
 		status = exception == EXEXIT && savestatus >= 0 ? savestatus : exitstatus;
 	} else {
 		handler = &jmploc;
+		pushsubshellvars();
+		pushsubshellredir();
 		loopnest = 0;
-		status = redirectsafe(n->nredir.redirect, REDIR_PUSH);
-		if (!status)
-			status = evaltree(n->nredir.n, flags & EV_TESTED);
+		if (n->nredir.redirect)
+			status = eval_compound_redirection(n->nredir.n, n->nredir.redirect, flags, &(struct compound_redirection){0});
+		else
+			status = evaltree(n->nredir.n, flags & EV_CONTEXT);
 	}
 	INTOFF;
 	unwindredir(redir_stop);
 	unwindfiles(file_stop);
 	unwindlocalvars(localvar_stop);
+	freeparam(&shellparam);
+	shellparam = saveparam;
+	int direrr = popdir();
 	popstackmark(&smark);
 	savestatus = savesavestatus;
 	evalskip = saveevalskip;
 	loopnest = saveloopnest;
 	handler = savehandler;
 	RESTOREINT(saveint);
+	if (direrr)
+		sh_error("cannot restore subshell directory");
 	if (e && exception != EXEXIT && exception != EXEND)
 		longjmp(handler->loc, 1);
 	return status;
@@ -707,6 +962,8 @@ static void
 finish_pipeline_producer(void *argument)
 {
 	struct pipeline_producer *producer = argument;
+	if (!producer)
+		return;
 	pipeline_stdout = producer->previous_output;
 	if (producer->output) {
 		fflush(thread_stdout);
@@ -720,35 +977,99 @@ finish_pipeline_producer(void *argument)
 	free(producer->commands);
 }
 
-/* A lookup or redirection failure leaves the pipe in ios_system's pending
- * streams. Close it before another stage can inherit it or wait for EOF. */
+/* An undispatched stage can leave pipe endpoints and redirections pending.
+ * Close them before another stage can inherit them or wait for EOF. */
 static void
 discard_pipeline_streams(void)
 {
-	struct pipeline_producer pending = { .previous_output = pipeline_stdout };
-	ios_activateChildStreams(&pending.input, &pending.output, &pending.error);
-	if (pending.input)
-		fclose(thread_stdin);
-	finish_pipeline_producer(&pending);
+	FILE *borrowed_stdin = thread_stdin;
+	FILE *borrowed_stdout = thread_stdout;
+	FILE *borrowed_stderr = thread_stderr;
+	FILE *input = NULL, *output = NULL, *error = NULL;
+
+	ios_activateChildStreams(&input, &output, &error);
+	restore_command_streams(input, output, error,
+				borrowed_stdin, borrowed_stdout, borrowed_stderr);
+}
+
+/* Inline stages share the interpreter but unwind their shell state before
+ * the next stage or the pipeline caller resumes. */
+static int
+eval_pipeline_stage(union node *command, int flags, struct pipeline_producer *producer, int isolate)
+{
+	struct jmploc frame;
+	struct jmploc *saved_handler = handler;
+	struct stackmark smark;
+	struct shparam saveparam = shellparam;
+	struct parsefile *file_stop = parsefile;
+	struct localvar_list *localvar_stop = pushlocalvars(0);
+	struct redirtab *redir_stop = pushredir(NULL);
+	int saveevalskip = evalskip;
+	int saveloopnest = loopnest;
+	volatile int directory_scope = 0;
+	int direrr = 0;
+	int saveint;
+	int raised, status;
+
+	SAVEINT(saveint);
+	setstackmark(&smark);
+	pthread_cleanup_push(finish_pipeline_producer, producer);
+	raised = setjmp(frame.loc);
+	if (!raised) {
+		handler = &frame;
+		if (isolate) {
+			INTOFF;
+			struct shparam params = copy_shell_params();
+			pushdir();
+			shellparam = params;
+			directory_scope = 1;
+			INTON;
+			pushsubshellvars();
+			pushsubshellredir();
+			/* A consumer starts with its pipeline input. */
+			if (!producer)
+				use_redirected_stdin();
+		}
+		/* An unredirected list has no NREDIR node. Keep the stage's
+		 * pipe open across builtins until the final command takes it. */
+		if (!producer && (command->type == NSEMI || command->type == NAND || command->type == NOR))
+			status = eval_compound_redirection(command, NULL, flags, &(struct compound_redirection){0});
+		else
+			status = evaltree(command, flags);
+	} else {
+		status = exitstatus;
+	}
+	handler = saved_handler;
+	INTOFF;
+	unwindredir(redir_stop);
+	unwindfiles(file_stop);
+	unwindlocalvars(localvar_stop);
+	if (directory_scope) {
+		freeparam(&shellparam);
+		shellparam = saveparam;
+		direrr = popdir();
+	}
+	popstackmark(&smark);
+	evalskip = saveevalskip;
+	loopnest = saveloopnest;
+	RESTOREINT(saveint);
+	/* Publish the producer's EOF before waiting for a consumer. */
+	pthread_cleanup_pop(1);
+	if (direrr)
+		sh_error("cannot restore pipeline stage directory");
+	if (raised && exception != EXEND && !(producer && exception == EXPIPE))
+		longjmp(saved_handler->loc, raised);
+	return status;
 }
 
 static void
 eval_pipeline_producer(struct nodelist **commands, int flags)
 {
 	struct pipeline_producer producer = { .commands = commands, .previous_output = pipeline_stdout };
-	struct jmploc frame;
-	struct jmploc *saved_handler = handler;
-	struct stackmark smark;
-	struct parsefile *file_stop = parsefile;
-	struct localvar_list *localvar_stop = pushlocalvars(0);
-	struct redirtab *redir_stop = pushredir(NULL);
-	int saveevalskip = evalskip;
-	int saveloopnest = loopnest;
 	struct cmdentry entry;
 	union node *command = commands[0]->n;
 	int owned = 0;
-	int saveint;
-	int raised;
+
 	/* Let ios_system own a simple external producer's pending pipe. Activating
 	 * it here would borrow it to the child and postpone EOF until after the
 	 * synchronous WebAssembly queue has already started the consumer.
@@ -758,32 +1079,11 @@ eval_pipeline_producer(struct nodelist **commands, int flags)
 		find_command(command->ncmd.args->narg.text, &entry, 0, pathval());
 		owned = entry.cmdtype == CMDNORMAL;
 	}
-	// Keep the producer's streams active across the entire syntax tree, rather
-	// than letting its first builtin consume and close the pending redirect.
+	/* Keep the producer streams active across the entire syntax tree. */
 	if (!owned)
 		ios_activateChildStreams(&producer.input, &producer.output, &producer.error);
 	pipeline_stdout = producer.output ? thread_stdout : NULL;
-	SAVEINT(saveint);
-	setstackmark(&smark);
-	pthread_cleanup_push(finish_pipeline_producer, &producer);
-	raised = setjmp(frame.loc);
-	if (!raised) {
-		handler = &frame;
-		evaltree(commands[0]->n, flags & ~EV_NOFORK);
-	}
-	handler = saved_handler;
-	INTOFF;
-	unwindredir(redir_stop);
-	unwindfiles(file_stop);
-	unwindlocalvars(localvar_stop);
-	popstackmark(&smark);
-	evalskip = saveevalskip;
-	loopnest = saveloopnest;
-	RESTOREINT(saveint);
-	// Publish EOF on success, command-not-found, shell exceptions and cancellation.
-	pthread_cleanup_pop(1);
-	if (raised && exception != EXPIPE)
-		longjmp(saved_handler->loc, raised);
+	eval_pipeline_stage(command, flags & ~(EV_NOFORK | EV_PIPE_EXEC), &producer, !owned);
 }
 #endif
 
@@ -828,6 +1128,20 @@ expredir(union node *n)
  * of all the rest.)
  */
 #if TARGET_OS_IPHONE
+struct pipeline_setup {
+	struct nodelist **commands;
+	int writer;
+};
+
+static void
+cancel_pipeline_setup(void *argument)
+{
+	volatile struct pipeline_setup *setup = argument;
+	if (setup->writer >= 0)
+		close(setup->writer);
+	free(setup->commands);
+}
+
 extern void ios_IsMainThread(int value);
 #endif
 
@@ -905,42 +1219,55 @@ evalpipe(union node *n, int flags)
 	volatile struct pipeline_job *outer = pipeline_job;
 	volatile int last_status = -1;
 	pipeline_job = &job;
-	volatile int pending_write = -1;
-	volatile int evaluating_producer = 0;
+	volatile struct pipeline_setup setup = { lplist, -1 };
+	int raised;
 	struct jmploc frame;
 	struct jmploc *saved_handler = handler;
-	if (!setjmp(frame.loc)) {
+	pthread_cleanup_push(cancel_pipeline_setup, (void *)&setup);
+	raised = setjmp(frame.loc);
+	if (!raised) {
 		handler = &frame;
 		for (int j = pipelen - 1; j >= 1; j--) {
 			if (pipe(pip) < 0) {
 				sh_error("Pipe call failed");
 			}
-			pending_write = pip[1];
+			setup.writer = pip[1];
 			// Create stdin for the command:
 			ios_dup2(pip[0], STDIN_FILENO); // sets child_stdin
-			int result = evaltree(lplist[j]->n, flags | EV_NOFORK);
+			/* The pipeline's final status controls errexit. */
+			int stage_flags = flags | EV_NOFORK | EV_PIPE_EXEC;
+			if (j != pipelen - 1)
+				stage_flags |= EV_TESTED;
+			int result = eval_pipeline_stage(lplist[j]->n, stage_flags, NULL, 1);
 			if (j == pipelen - 1 && job.pid < 0)
 				last_status = result;
 			discard_pipeline_streams();
 			// Create stdout for the next command:
 			ios_dup2(pip[1], STDOUT_FILENO);
-			pending_write = -1;
+			setup.writer = -1;
 		}
-		evaluating_producer = 1;
+		setup.commands = NULL; /* The producer takes ownership. */
 		eval_pipeline_producer(lplist, flags);
+		/* A failed redirect can return without dispatching the producer. */
+		discard_pipeline_streams();
 		/* A later producer may already have overwritten the session status. */
 		status = job.pid >= 0 ? pipeline_waitpid(job.pid) : 0;
 		if (last_status >= 0)
 			status = last_status;
 	} else {
 		int saved_status = exitstatus;
-		int producer_error = evaluating_producer && exception == EXERROR;
+		int producer_error = !setup.commands && exception == EXERROR;
 		handler = saved_handler;
 		/* Publish EOF before waiting for a started native consumer. Restore the
 		 * pane's cancellation target and mode only after that consumer exits. */
 		discard_pipeline_streams();
-		if (pending_write >= 0)
-			close(pending_write);
+		if (setup.writer >= 0) {
+			int cancelstate;
+			pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+			close(setup.writer);
+			setup.writer = -1;
+			pthread_setcancelstate(cancelstate, NULL);
+		}
 		if (job.pid >= 0) {
 			int result = pipeline_waitpid(job.pid);
 			if (producer_error && last_status < 0)
@@ -949,15 +1276,8 @@ evalpipe(union node *n, int flags)
 		if (producer_error && last_status >= 0)
 			saved_status = last_status;
 		exitstatus = saved_status;
-		pipeline_job = outer;
-		if (job.pid >= 0)
-			socket_foreground_pid(job.previous);
-		if (interactiveStatusBefore)
-			ios_startInteractive();
-		else
-			ios_stopInteractive();
-		longjmp(saved_handler->loc, 1);
 	}
+	pthread_cleanup_pop(1);
 	handler = saved_handler;
 	pipeline_job = outer;
 	if (job.pid >= 0)
@@ -967,11 +1287,45 @@ evalpipe(union node *n, int flags)
 		ios_startInteractive(); 
 	else
 		ios_stopInteractive();
+	if (raised)
+		longjmp(saved_handler->loc, 1);
 #endif
 	return status;
 }
 
 
+
+#if TARGET_OS_IPHONE
+struct substitution_streams {
+	FILE *output, *capture;
+	int reader;
+	void **registration;
+	void (*exchange)(FILE **);
+	FILE *pending[3];
+};
+
+static void
+cancel_substitution(void *argument)
+{
+	struct substitution_streams *streams = argument;
+
+	thread_stdout = streams->output;
+	if (streams->exchange) {
+		discard_pipeline_streams();
+		if (streams->capture) {
+			streams->exchange(streams->pending);
+			discard_pipeline_streams();
+		}
+	}
+	if (streams->capture) {
+		ashell_unregister_owned_streams(streams->registration);
+		/* Nobody will read buffered output after cancellation. */
+		fpurge(streams->capture);
+		fclose(streams->capture);
+	}
+	close(streams->reader);
+}
+#endif
 
 /*
  * Execute a command inside back quotes.  If it's a builtin command, we
@@ -1012,6 +1366,9 @@ evalbackcmd(union node *n, struct backcmd *result)
 	close(pip[1]);
 #else
 	jp = NULL;
+	struct shparam saveparam = shellparam;
+	struct parsefile *file_stop = parsefile;
+	struct redirtab *redir_stop = pushredir(NULL);
 	FILE *old_stdout = thread_stdout;
 	FILE *capture = fdopen(pip[1], "w");
 	void *registration = NULL;
@@ -1029,18 +1386,62 @@ evalbackcmd(union node *n, struct backcmd *result)
 		close(pip[0]);
 		sh_error("Cannot register command substitution output");
 	}
+	struct localvar_list *localvar_stop = pushlocalvars(0);
+	pushdir();
+	shellparam = copy_shell_params();
+	/* In a pipeline such as "producer | case $(...) in ...", the
+	 * pending endpoints belong to the selected command, not the capture. */
+	void (*exchange)(FILE **) = dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams");
+	int cancelstate, direrr;
+	struct substitution_streams streams = {
+		old_stdout, capture, pip[0], &registration, exchange, {NULL, NULL, NULL}
+	};
+	if (exchange)
+		exchange(streams.pending);
+	pthread_cleanup_push(cancel_substitution, &streams);
 	thread_stdout = capture;
 	raised = setjmp(jmploc.loc);
 	if (!raised) {
 		handler = &jmploc;
+		pushsubshellredir();
+		pushsubshellvars();
 		ifsfree();
-		evaltree(n, 0);
-		flushall();
+		/* A short capture may be consumed without a subsequent job wait. */
+		back_exitstatus = evaltree(n, 0);
+	} else if (exception == EXEND) {
+		/* exec ended the substitution, so its status and capture belong
+		 * to the caller's expansion. Other exceptions still propagate. */
+		back_exitstatus = exitstatus;
+		raised = 0;
 	}
+	if (!raised)
+		flushall();
+	/* Unregister may wait for a borrower. Keep both pipe ends and
+	 * the saved pipeline streams under cancellation cleanup until it returns. */
+	ashell_unregister_owned_streams(&registration);
+	/* Finish the stream handoff as one step. If a pending cancellation
+	 * fires on re-enable, cleanup still owns the reader. */
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
 	thread_stdout = old_stdout;
 	handler = savehandler;
-	ashell_unregister_owned_streams(&registration);
+	if (exchange) {
+		discard_pipeline_streams();
+		exchange(streams.pending);
+	}
 	fclose(capture);
+	streams.capture = NULL;
+	unwindredir(redir_stop);
+	unwindfiles(file_stop);
+	unwindlocalvars(localvar_stop);
+	freeparam(&shellparam);
+	shellparam = saveparam;
+	direrr = popdir();
+	pthread_setcancelstate(cancelstate, NULL);
+	pthread_cleanup_pop(0);
+	if (direrr) {
+		close(pip[0]);
+		sh_error("cannot restore command substitution directory");
+	}
 	if (raised) {
 		close(pip[0]);
 		longjmp(handler->loc, 1);
@@ -1139,12 +1540,15 @@ evalcommand(union node *cmd, int flags)
 	int spclbltin;
 	int cmd_flag;
 	int execcmd;
+	int redir_flags = REDIR_PUSH | REDIR_SAVEFD2;
 	int status;
 	char **nargv;
 	int vflags;
 	int vlocal;
 #if TARGET_OS_IPHONE
 	char* argv_0;
+	int pipeline_exec;
+	int report_missing = 0;
 #endif
 
 	errlinno = lineno = cmd->ncmd.linno;
@@ -1217,6 +1621,13 @@ evalcommand(union node *cmd, int flags)
 			vflags = VEXPORT;
 	}
 
+#if TARGET_OS_IPHONE
+	pipeline_exec = (flags & EV_PIPE_EXEC) && execcmd && argc > 1;
+	if (pipeline_exec) {
+		vlocal = 1;
+		execcmd = 0;
+	}
+#endif
 	localvar_stop = pushlocalvars(vlocal);
 
 	/* Reserve one extra spot at the front for shellexec. */
@@ -1236,17 +1647,26 @@ evalcommand(union node *cmd, int flags)
 	preverrout.fd = 2;
 #if TARGET_OS_IPHONE
 	preverrout.stream = thread_stdout;
+	if (execcmd && argc == 1)
+		redir_flags |= REDIR_EXEC_STDIN;
+	/* Deferred commands skip socket_eval_input's persistent stdin wrapper. */
+	if (pipeline_exec || ((flags & EV_NOFORK) && cmdentry.cmdtype != CMDBUILTIN))
+		redir_flags |= REDIR_PIPE_EXEC;
 	argv_0 = NULL;
 #endif
 	expredir(cmd->ncmd.redirect);
 	redir_stop = pushredir(cmd->ncmd.redirect);
-	status = redirectsafe(cmd->ncmd.redirect, REDIR_PUSH|REDIR_SAVEFD2);
+	status = redirectsafe(cmd->ncmd.redirect, redir_flags);
 
 	if (unlikely(status)) {
 bail:
 		exitstatus = status;
 
-		/* We have a redirection error. */
+#if TARGET_OS_IPHONE
+		/* A redirection error ends this exec stage of the pipeline. */
+		if (pipeline_exec || (execcmd && spclbltin > 0 && pipeline_job))
+			exraise(EXEND);
+#endif
 		if (spclbltin > 0)
 			exraise(EXERROR);
 
@@ -1301,7 +1721,7 @@ bail:
 				argv[0] = newName;
 			} else {
 				free(newName);
-				sh_warnx("%s: %s", argv[0], errmsg(ENOENT, E_EXEC));
+				report_missing = 1;
 			}
 		}
 		if (cmdentry.cmdtype == CMDERROR) 
@@ -1314,6 +1734,22 @@ bail:
 	/* Execute the command. */
 	switch (cmdentry.cmdtype) {
 	case CMDUNKNOWN:
+#if TARGET_OS_IPHONE
+		{
+			FILE *borrowed_stdin = thread_stdin;
+			FILE *borrowed_stdout = thread_stdout;
+			FILE *borrowed_stderr = thread_stderr;
+			FILE *input = NULL, *output = NULL, *error = NULL;
+
+			/* No command will take these streams. A pending stderr
+			 * duplicate can otherwise keep a backquote pipe open. */
+			ios_activateChildStreams(&input, &output, &error);
+			if (report_missing)
+				sh_warnx("%s: %s", argv[0], errmsg(ENOENT, E_EXEC));
+			restore_command_streams(input, output, error,
+						borrowed_stdin, borrowed_stdout, borrowed_stderr);
+		}
+#endif
 		status = 127;
 #ifdef FLUSHERR
 		flushout(&errout);
@@ -1343,14 +1779,16 @@ bail:
 			setpwd(NULL, 0);
 			break;
 		} else {
-			char** localEnvironment = listvars(0,VUNSET,NULL);
-			/* ios_fork holds the PID lock until exec registers the command.
-			 * A missing reader must never reserve a PID. */
-			if (pipeline_job && pipeline_job->pid < 0) {
-				pipeline_job->pid = ios_fork();
-				pipeline_job->previous = socket_foreground_pid(pipeline_job->pid);
+			if (local_stream_scopes) {
+				int error = stage_deferred_exec_streams();
+				if (error) {
+					sh_warnx("cannot prepare pipeline streams: %s", strerror(error));
+					status = 2;
+					goto bail;
+				}
 			}
-			ios_execve(argv[0], argv, localEnvironment);
+			char** localEnvironment = listvars(0,VUNSET,NULL);
+			pipeline_exec_command(argv, localEnvironment);
 			stunalloc(localEnvironment);
 			break;
 		}
@@ -1371,6 +1809,24 @@ bail:
 #endif
 
 	case CMDBUILTIN:
+#if TARGET_OS_IPHONE
+		if (pipeline_exec) {
+			if (local_stream_scopes) {
+				int error = stage_deferred_exec_streams();
+
+				if (error) {
+					sh_warnx("cannot prepare exec streams: %s", strerror(error));
+					status = 2;
+					goto bail;
+				}
+			}
+			/* Let ios_system take the pending pipe before evaluating the
+			 * producer. The enclosing pipeline owns the wait and status. */
+			pipeline_exec_command(argv + 1, environment());
+			exitstatus = 0;
+			exraise(EXEND);
+		}
+#endif
 		if (evalbltin(cmdentry.u.cmd, argc, argv, flags) &&
 		    !(exception == EXERROR && spclbltin <= 0)) {
 raise:
@@ -1405,11 +1861,13 @@ out:
 
 #if TARGET_OS_IPHONE
 static void
-restore_builtin_streams(FILE *old_stdin, FILE *old_stdout, FILE *old_stderr,
+restore_command_streams(FILE *old_stdin, FILE *old_stdout, FILE *old_stderr,
 		       FILE *borrowed_stdin, FILE *borrowed_stdout, FILE *borrowed_stderr)
 {
 	if (old_stdin != NULL) {
-		if (fileno(thread_stdin) > 2 && thread_stdin != borrowed_stdin &&
+		int fd = fileno(thread_stdin);
+
+		if ((fd < 0 || fd > 2) && thread_stdin != borrowed_stdin &&
 		    thread_stdin != thread_stdout && thread_stdin != thread_stderr &&
 		    thread_stdin != borrowed_stdout && thread_stdin != borrowed_stderr)
 			fclose(thread_stdin);
@@ -1473,7 +1931,12 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
 #endif
 		status = (*cmd->builtin)(argc, argv);
 #if TARGET_OS_IPHONE
-		restore_builtin_streams(old_stdin, old_stdout, old_stderr,
+		/* Observe write errors while the builtin's stdout is still active. */
+		if (fflush(thread_stdout) == EOF || ferror(thread_stdout)) {
+			out1->flags |= OUTPUT_ERR;
+			clearerr(thread_stdout);
+		}
+		restore_command_streams(old_stdin, old_stdout, old_stderr,
 				borrowed_stdin, borrowed_stdout, borrowed_stderr);
 		old_stdin = old_stdout = old_stderr = NULL;
 #endif
@@ -1486,7 +1949,7 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
 cmddone:
 #if TARGET_OS_IPHONE
 	if (i)
-		restore_builtin_streams(old_stdin, old_stdout, old_stderr,
+		restore_command_streams(old_stdin, old_stdout, old_stderr,
 				borrowed_stdin, borrowed_stdout, borrowed_stderr);
 #endif
 	freestdout();
@@ -1524,7 +1987,7 @@ evalfun(struct funcnode *func, int argc, char **argv, int flags)
 	shellparam.p = argv + 1;
 	shellparam.opt_ind = 1;
 	shellparam.optoff = -1;
-	evaltree(func->n.ndefun.body, flags & EV_TESTED);
+	evaltree(func->n.ndefun.body, flags & EV_CONTEXT);
 funcdone:
 	INTOFF;
 	loopnest = saveloopnest;
@@ -1652,17 +2115,21 @@ int
 execcmd(int argc, char **argv)
 {
 	if (argc > 1) {
+#if TARGET_OS_IPHONE
+		int interactiveStatusBefore = ios_storeInteractive();
+		int status = socket_exec_command(argv + 1, environment());
+
+		if (interactiveStatusBefore)
+			ios_startInteractive();
+		else
+			ios_stopInteractive();
+		/* End this shell with the status of the dispatched command. */
+		exitstatus = status;
+		exraise(EXEND);
+#else
 		iflag = 0;		/* exit on error */
 		mflag = 0;
 		optschanged();
-#if TARGET_OS_IPHONE
-		int interactiveStatusBefore = ios_storeInteractive();
-		socket_exec_command(argv + 1, NULL);
-		if (interactiveStatusBefore) 
-			ios_startInteractive(); 
-		else
-			ios_stopInteractive(); 
-#else 		
 		shellexec(argv + 1, pathval(), 0);
 #endif
 	}

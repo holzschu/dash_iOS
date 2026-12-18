@@ -26,12 +26,50 @@ Return to the repository root, copy the prerequisite's `Resources/commandDiction
 
 ```sh
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -isysroot "$simulator_sdk" -fobjc-arc -Wall -Wextra -Wno-unused-parameter -F .build/probe/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/pipelines.m -o .build/probe/pipelines
-for scenario in group early-reader heredoc subshell-next subshell-status wasm-producer-eof wasm-producer-fails wasm-consumer-skips pipeline-environment pipeline-error-unwind pipeline-error-next pipeline-error-missing pipeline-error-middle pipeline-error-both command-consumer unset-semantics unset-environment; do
+for scenario in group compound-stdin early-reader heredoc heredoc-512 heredoc-513 subshell-next subshell-status subshell-output subshell-output-exit subshell-exec-stdin substitution-exec-stdin substitute-child substitute-bindings substitute-exit substitute-error substitute-parameters compound-exec-stdin compound-dup-stdin compound-dup-closed exec-stdin-file exec-stdin-pipe closed-stdout wasm-producer-eof wasm-producer-fails wasm-consumer-skips pipeline-environment pipeline-error-unwind pipeline-error-next pipeline-error-missing pipeline-error-middle pipeline-error-both pipeline-error-input-redirect command-consumer pipeline-empty-eval pipeline-empty-eval-middle pipeline-exec-producer pipeline-exec-substitution pipeline-exec-producer-seven pipeline-exec-last-seven pipeline-exec-errexit pipeline-exec-compound-errexit pipeline-exec-middle pipeline-exec-prefix pipeline-exec-producer-scope pipeline-exec-producer-redirect pipeline-exec-compound-redirect pipeline-exec-compound-middle-redirect pipeline-exec-compound-final-redirect pipeline-exec-compound-reader pipeline-exec-after-builtin pipeline-exec-reader-after-builtin pipeline-exec-closed-stdin pipeline-exec-group-output pipeline-exec-subshell pipeline-exec-stage-parameters pipeline-exec-stage-parameters-error pipeline-exec-consumer-stdin pipeline-exec-consumer-redirect pipeline-exec-middle-redirect pipeline-exec-producer-missing pipeline-exec-consumer-missing direct-exec-redirect direct-exec-zero direct-exec-seven unset-semantics unset-environment; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/pipelines" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```
 
+With an ios_system framework exporting `ios_exchangeChildStreams`, also run:
+
+```sh
+for scenario in nested-case pipeline-dup-stdin pipeline-exec-last-zero pipeline-exec-group-file pipeline-exec-group-heredoc pipeline-exec-closed-stdin-read pipeline-exec-stage-file; do
+    xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/pipelines" "$PWD/.build/dash/src/dash" "$scenario"
+done
+```
+
+In `nested-case`, the middle stage expands a command substitution before choosing a reader. Both readers require EOF after the producer's single line. The redirected group input cases use the exchange API to close the pending pipe reader before the file or heredoc replaces it. On a framework without the symbol, both cases still return status 7 and print both lines, with the descriptor count increasing from 7 to 8.
+
+`subshell-exec-stdin` binds distinct files with `exec` in the caller and an inline subshell. It expects `inner` followed by `outer`, each on its own line. `closed-stdout` expects `printf hidden >&-` to return 1, emit no caller output, and leave the next commands able to write. Both cases check the final Dash status, exact caller stdout and open descriptor counts.
+
+`substitution-exec-stdin` verifies that an `exec` inside a command substitution preserves the caller input, including a substitution expanded between redirects in the same `exec` command. `compound-exec-stdin` verifies that `exec` inside a group supersedes the group input until group exit, then restores caller input. Both check exact stdout, status and descriptor counts.
+
+`exec-stdin-file` and `exec-stdin-pipe` run the native `first-line` command twice in sequence after `exec` binds stdin. The fixture uses `getline`. The inputs are a regular file and a short pipe-backed heredoc. Both cases require `one` and `two` with newlines, status 0 and unchanged descriptor counts.
+
+`compound-dup-stdin` checks that `3<&0` binds persistent stdin and then honors an input redirect earlier in the same list. `compound-dup-closed` checks that a nested alias from closed stdout fails with status 2 and a bad-descriptor diagnostic, leaving caller stdout empty. Both check descriptor counts.
+
+`pipeline-dup-stdin` uses `3<&0 <&3` on a native consumer, then reads caller stdin. It expects the producer line and the caller line in order, and requires the optional `ios_exchangeChildStreams` export. `subshell-output` checks that two writes inside a redirected subshell both reach its file and the next write reaches caller stdout. `subshell-output-exit` also requires the subshell to preserve an explicit exit status of 7. These cases check status and descriptor counts.
+
+`substitute-child` and `substitute-exit` use `exec` to dispatch a registered native command from a command substitution. The caller must print the captured `ok` and status 0 or 7, with no extra output, diagnostics, or open descriptors. The status-7 case dispatches through `eval` and continues on the next line of the outer script. `substitute-error` checks that an invalid export still propagates status 2 and its diagnostic. `substitute-parameters` checks that `shift` and `set --` inside a command substitution preserve the caller's positional arguments.
+
+`pipeline-exec-*` exercises `exec` in producer, middle and final stages through native commands. It checks pipeline continuation, substitution capture, the final reader status, and `set -e` with that status. `pipeline-exec-last-zero` also verifies that the final stage can alias pipe input and that its environment assignment and descriptor alias are scoped to that stage. `direct-exec-zero` and `direct-exec-seven` require a standalone `exec` to end the shell with the native command status. These cases check exact output and descriptor counts.
+
+`pipeline-exec-prefix` and `pipeline-exec-producer-scope` check the child command environment and restoration of caller variables, directory and fd 7. The producer, middle and consumer redirect cases require a missing-input diagnostic and pipeline continuation according to the final stage status. The compound redirect cases check that a failed `exec` skips the rest of its group in the producer, middle or final stage while the outer list continues. `pipeline-exec-consumer-stdin` checks that an operandless `exec </dev/null` in the consumer leaves the caller able to read its original input. The missing-command cases require the runtime diagnostic and final stage statuses of 1 and 127. `direct-exec-redirect` checks that the same redirect failure ends a standalone shell with status 2.
+
+`pipeline-exec-closed-stdin` requires `printf x | { exec 0<&-; exec envprobe seven; }` to print `ok` and return 7 with unchanged descriptor counts. `pipeline-exec-closed-stdin-read` uses a native reader that requires `EBADF` from stdin and checks the same status and descriptor counts.
+
+`pipeline-exec-stage-file` gives the parent and the deferred stage distinct `exec` stdin files. The first two consumers must read the pipe, the stage that rebinds stdin must read its own file, and the final reader must still read the parent's file. The fixture checks exact stdout, status 0 and unchanged descriptor counts.
+
+`pipeline-exec-compound-reader` verifies that the reader gets its input, skips the remainder of its group after `exec`, and returns status 7 to the outer list. The positional-parameter cases exercise `shift` and `set --` in a producer and check the original caller arguments after normal completion and after an `exec` redirect error.
+
+`pipeline-empty-eval` runs `printf x | eval '' 2>&1` and requires status 0, empty stdout and an unchanged descriptor count. `pipeline-empty-eval-middle` adds a final reader that requires EOF, and expects status 1, empty stdout and an unchanged descriptor count. The stderr duplicate can leak in the final stage or keep the next stage's pipe open in the middle stage.
+
+`pipeline-exec-group-output` redirects a consumer group's output to a file and requires the native reader's exact bytes in that file. `pipeline-exec-subshell` checks reader output through a parenthesized consumer. Both require status 7, exact continuation output, empty stderr, and an unchanged descriptor count. `pipeline-exec-group-file` and `pipeline-exec-group-heredoc` use a native reader before the deferred `exec` and require both lines from the group's redirected input, including a pipe-backed heredoc.
+
 `pipeline-error-missing` requires a diagnostic and status 127 from a missing reader, then runs another pipeline in the same shell. `pipeline-error-middle` requires the final reader to see EOF and return 1 even when the producer succeeds. `pipeline-error-both` requires status 127 from a missing reader even when the producer rejects an invalid export. All three check open descriptors and foreground restoration.
+
+`pipeline-error-input-redirect` runs an external producer with a missing input file and appends the reader's output to a scratch file. It requires the missing-input diagnostic, an empty append file, and the reader's EOF status 1. The shell then runs another pipeline and reads the caller's stdin. The probe expects status 0, 25 stdout bytes, unchanged descriptor counts, and restored foreground state within the five-second alarm.
 
 The grouped producer, early-reader, heredoc and subshell cases check complete output, EOF handling and continuation after a subshell exits. Their expected results are `group: status=0 bytes=4`, `early-reader: status=0 bytes=2`, `heredoc: status=0 bytes=4`, `subshell-next: status=0 bytes=5`, and `subshell-status: status=7 bytes=0`, `wasm-producer-eof: status=0 bytes=5`, `wasm-producer-fails: status=0 bytes=7` and `wasm-consumer-skips: status=0 bytes=5`, each with `PASS`. The environment and unwind cases report `pipeline-environment: status=0 bytes=51` and `pipeline-error-unwind: status=1 bytes=0`, also with `PASS`. These checks do not qualify interactive libedit hooks or physical-device behavior.
 
@@ -104,10 +142,18 @@ The iOS login marker must be exported through Dash's variable table so a child i
 
 `stderr-dup` writes through `>&2` and checks exact caller stderr and empty stdout. Without the thread-local source mapping, the output goes to process stderr and builtin cleanup closes that process descriptor.
 
+`script-fd` holds an unrelated host file at descriptor 7 and runs a script containing `exec 7<&0 </dev/null`. It checks that stdin reaches EOF, nested redirections restore the logical descriptor, and `exec <&7 7<&-` restores the caller input and closes the logical alias. It also checks the host file contents and open descriptor count. A read from the closed alias must report a redirection error.
+
+`missing-redir` captures the diagnostic from a missing command in backquotes and in an assignment, checks status 127 for the assignment and a directly redirected invocation, then reads caller stdin and writes to caller stdout and stderr. It also checks the open descriptor count after Dash exits. The alarm bounds the capture if a duplicate writer prevents EOF.
+
+`compound-redir` checks the exact files from a redirected group and its nested group, including output from an external pipeline stage. It also checks a false group status, a partially applied redirection that fails, and an exit from a redirected group inside a subshell. The caller streams and descriptor count must survive. The fixture registers a first-line reader as `head` so the pipeline uses ordinary ios_system dispatch without requiring the app's command frameworks.
+
+`compound-heredoc-substitution` checks that an append redirect and its `2>&1` duplicate survive a pipeline and a second substitution in a later heredoc. It compares the complete appended file byte for byte, checks the next commands' caller streams, and requires an unchanged descriptor count. The harness uses the same `head` fixture and a five-second alarm.
+
 Build as for `pipelines.m`, replacing the source and executable name with `input-lifetime.m` and `input-lifetime`. Run each case in a fresh process:
 
 ```sh
-for scenario in borrowed script stdout-alias stderr-dup; do
+for scenario in borrowed script stdout-alias stderr-dup script-fd missing-redir compound-redir compound-heredoc-substitution; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/input-lifetime" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```
@@ -129,3 +175,46 @@ codesign --force --sign - .build/dash/src/dash
 codesign --force --sign - .build/probe/environment-reentry
 xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/environment-reentry" "$PWD/.build/dash/src/dash"
 ```
+
+# Overlapping directory scopes
+
+`directory-scope.m` dispatches two root shells through the ios_system command catalog. Each shell enters an inline subshell and runs `cd .` before a native gate blocks it, so both directory scopes hold a saved directory. The gates force entry A, entry B, exit A, exit B and serialize the actual directory changes. Relative file markers verify the physical cwd after each change and after each scope exits. The probe requires distinct dyld image addresses for `dash` and `dashA`, exact stdout from each shell, empty stderr and two successful exits. The probe exercises per-image Dash state in one process. Worker cwd isolation comes from running one shell per extension process.
+
+Use the arm64 simulator ios_system framework and command dictionary from the pipeline setup. Put two copies of the same arm64 simulator Dash dylib into a fresh probe directory. Give the copies distinct loader identities so ios_system can choose a separate interpreter slot for the second shell:
+
+```sh
+for slot in dash dashA; do
+    mkdir -p "$PROBE/Frameworks/$slot.framework"
+    image="$PROBE/Frameworks/$slot.framework/$slot"
+    cp "$DASH_DYLIB" "$image"
+    xcrun install_name_tool -id "@rpath/$slot.framework/$slot" "$image"
+    codesign --force --sign - "$image"
+done
+cat > "$PROBE/dash-routing.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>dash</key><array>
+<string>@rpath/dash.framework/dash</string><string>main</string><string></string><string>file</string>
+</array></dict></plist>
+PLIST
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -fobjc-arc -Wall -Wextra -Wno-unused-parameter -F "$PROBE/Frameworks" -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/directory-scope.m -o "$PROBE/directory-scope"
+xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist"
+xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist" search-only
+xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist" cancel
+xcrun simctl spawn "$SIMULATOR_UDID" "$PROBE/directory-scope" "$PROBE/dash-routing.plist" cancel-substitution
+```
+
+The `cancel-substitution` case cancels a pipeline inside a `case` selector and checks that borrowed streams stay open and the descriptor count returns to baseline. The `cancel` case waits for a shell marker from inside two nested directory scopes, then cancels the owned Dash command tree while its stdin writer stays open. The public background-command list leaves cwd restoration to Dash. The probe checks the physical cwd against the directory entered before the scopes and compares open descriptor counts before dispatch and after cleanup.
+
+# Libtool name-lister probe
+
+Run each case in a fresh Dash invocation. The host control uses stock macOS Dash, a nonexistent PATH for the missing-command case, and the system tr for the pipeline:
+
+```sh
+timeout -k 1s 5s env LC_ALL=C PATH=/nonexistent /bin/dash tests/libtool-nm-probe.sh nm
+timeout -k 1s 5s env LC_ALL=C PATH=/usr/bin:/bin /bin/dash tests/libtool-nm-probe.sh tr
+```
+
+Each case must print `BEGIN`, `RETURN`, and `PASS` on stdout, leave stderr empty, and exit 0. A missing `RETURN` after `BEGIN` at the deadline isolates the command substitution. A `RETURN` followed by a failure identifies a completed substitution with incorrect output or status.
+
+On Full, use the same script with `dash libtool-nm-probe.sh nm` and `dash libtool-nm-probe.sh tr` under the configure environment. Give each invocation its own deadline and retain stdout, stderr, and exit status or cancellation receipt. The `nm` mode requires `nm` to be absent in that environment. Start with `nm` because LibYAML 0.2.7 configure:7286 executes that capture on Darwin. The `tr` case is independent because configure:7334 executes it only for MinGW or Windows builds. If `nm` passes but configure still stops at 7233, add markers bracketing the 7286 capture and the next `rm`, heredoc, and compiler commands at 7373–7388 in a separate configure copy.

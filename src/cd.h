@@ -33,3 +33,8 @@
 int	cdcmd(int, char **);
 int	pwdcmd(int, char **);
 void	setpwd(const char *, int);
+#if TARGET_OS_IPHONE
+void	pushdir(void);
+int	popdir(void);
+void	unwinddirs(void *);
+#endif
