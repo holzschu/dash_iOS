@@ -307,6 +307,13 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[2], "pipeline-exec-last-seven")) {
             script = "value=$(printf 'pipe\\n' | exec first-line seven); printf '<%s>:%s\\n' \"$value\" \"$?\"";
             expected = "<pipe>:7\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-compound-errexit")) {
+            script = "set -e; printf x | { false; printf survived; }";
+            expected = "";
+            expectedStatus = 1;
+        } else if (!strcmp(argv[2], "substitute-bindings")) {
+            script = "value=outer; captured=$(value=inner; printf %s \"$value\"); printf %s:%s \"$value\" \"$captured\"";
+            expected = "outer:inner";
         } else if (!strcmp(argv[2], "pipeline-exec-errexit")) {
             script = "set -e; printf 'pipe\\n' | exec first-line seven; printf unreachable";
             expected = "pipe\n";

@@ -1216,7 +1216,10 @@ evalpipe(union node *n, int flags)
 			// Create stdin for the command:
 			ios_dup2(pip[0], STDIN_FILENO); // sets child_stdin
 			/* The pipeline's final status controls errexit. */
-			int result = eval_pipeline_stage(lplist[j]->n, flags | EV_NOFORK | EV_TESTED | EV_PIPE_EXEC, NULL, 1);
+			int stage_flags = flags | EV_NOFORK | EV_PIPE_EXEC;
+			if (j != pipelen - 1)
+				stage_flags |= EV_TESTED;
+			int result = eval_pipeline_stage(lplist[j]->n, stage_flags, NULL, 1);
 			if (j == pipelen - 1 && job.pid < 0)
 				last_status = result;
 			discard_pipeline_streams();
@@ -1375,9 +1378,7 @@ evalbackcmd(union node *n, struct backcmd *result)
 	if (!raised) {
 		handler = &jmploc;
 		pushsubshellredir();
-		pushlocalvars(1);
-		mklocal("PWD", 0);
-		mklocal("OLDPWD", 0);
+		pushsubshellvars();
 		ifsfree();
 		/* A short capture may be consumed without a subsequent job wait. */
 		back_exitstatus = evaltree(n, 0);
