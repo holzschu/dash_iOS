@@ -1560,21 +1560,25 @@ setprompt(int which)
 	show = 1;
 #else
 	show = !el;
-#endif
 #if TARGET_OS_IPHONE
-	/* The editor owns its prompt; print explicitly without an editor. */
-	if (show) {
-		pushstackmark(&smark, stackblocksize());
-		out2str(getprompt(NULL));
-		popstackmark(&smark);
-	}
-#else
-	if (show) {
-		pushstackmark(&smark, stackblocksize());
-		out2str(getprompt(NULL));
-		popstackmark(&smark);
+	if (el) {
+		FILE *input, *output;
+		int (*reader)(EditLine *, wchar_t *);
+
+		/* libedit's built-in reader needs terminal input and output to draw. */
+		show = el_wget(el, EL_GETCFN, &reader) == 0 &&
+		    reader == EL_BUILTIN_GETCFN &&
+		    el_get(el, EL_GETFP, 0, &input) == 0 &&
+		    el_get(el, EL_GETFP, 1, &output) == 0 &&
+		    (!isatty(fileno(input)) || !isatty(fileno(output)));
 	}
 #endif
+#endif
+	if (show) {
+		pushstackmark(&smark, stackblocksize());
+		out2str(getprompt(NULL));
+		popstackmark(&smark);
+	}
 }
 
 const char *
