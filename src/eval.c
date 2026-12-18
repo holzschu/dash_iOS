@@ -526,7 +526,9 @@ eval_compound_redirection(union node *body, union node *redirs, int flags,
 					sh_error("cannot keep compound redirections open: %s", strerror(error));
 				local_stream_scopes++;
 			}
-			status = evaltree(body, flags & EV_CONTEXT);
+			/* In a bare list the final native reader must be dispatched
+			 * before the producer, just like a single-command stage. */
+			status = evaltree(body, redirs ? flags & EV_CONTEXT : flags);
 		}
 	}
 	INTOFF;
@@ -1752,6 +1754,14 @@ bail:
 			setpwd(NULL, 0);
 			break;
 		} else {
+			if (local_stream_scopes) {
+				int error = stage_deferred_exec_streams();
+				if (error) {
+					sh_warnx("cannot prepare pipeline streams: %s", strerror(error));
+					status = 2;
+					goto bail;
+				}
+			}
 			char** localEnvironment = listvars(0,VUNSET,NULL);
 			pipeline_exec_command(argv, localEnvironment);
 			stunalloc(localEnvironment);

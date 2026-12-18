@@ -262,6 +262,10 @@ int main(int argc, char **argv) {
             script = "printf x | exec </dev/null; status=$?; "
                      "read -r line && printf '%s:%s:tail\\n' \"$status\" \"$line\"";
             expected = "0:caller input:tail\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-reader-after-builtin")) {
+            script = "printf 'pipe\\n' | { :; first-line seven; }";
+            expected = "pipe\n";
+            expectedStatus = 7;
         } else if (!strcmp(argv[2], "pipeline-exec-after-builtin")) {
             script = "printf 'pipe\\n' | { :; exec first-line seven; }";
             expected = "pipe\n";
@@ -312,7 +316,7 @@ int main(int argc, char **argv) {
             script = "value=$(printf 'pipe\\n' | exec first-line seven); printf '<%s>:%s\\n' \"$value\" \"$?\"";
             expected = "<pipe>:7\n";
         } else if (!strcmp(argv[2], "pipeline-exec-compound-errexit")) {
-            script = "set -e; printf x | { false; printf survived; }";
+            script = "set -e; printf ran >\"$PATH/producer\" | { false; printf survived; }";
             expected = "";
             expectedStatus = 1;
         } else if (!strcmp(argv[2], "substitute-bindings")) {
@@ -522,6 +526,12 @@ int main(int argc, char **argv) {
         char actual[sizeof hereExpected] = {0};
         size_t length = fread(actual, 1, sizeof(actual) - 1, output);
         BOOL passed = length == strlen(expected) && !strcmp(actual, expected) && status == expectedStatus && foregroundPID == 0;
+        if (!strcmp(argv[2], "pipeline-exec-compound-errexit")) {
+            NSString *path = [[NSString stringWithUTF8String:markerDirectory] stringByAppendingPathComponent:@"producer"];
+            NSData *contents = [NSData dataWithContentsOfFile:path];
+            passed = passed && [contents isEqualToData:[@"ran" dataUsingEncoding:NSUTF8StringEncoding]];
+            if (unlink(path.fileSystemRepresentation)) passed = NO;
+        }
         if (descriptorCase) {
             dprintf(STDERR_FILENO, "Descriptor regression output: [%s], descriptors=%d/%d\n",
                     actual, descriptorsBefore, descriptorsAfter);

@@ -600,7 +600,14 @@ openhere(union node *redir)
 #endif
 
 	if (len <= PIPESIZE) {
+#if TARGET_OS_IPHONE
+		struct pending_redirs pending = { .fd = { pip[0], pip[1], -1 } };
+		pthread_cleanup_push(close_pending_redirs, &pending);
+#endif
 		xwrite(pip[1], p, len);
+#if TARGET_OS_IPHONE
+		pthread_cleanup_pop(0);
+#endif
 		goto out;
 	}
 
