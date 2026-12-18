@@ -1390,6 +1390,9 @@ evalbackcmd(union node *n, struct backcmd *result)
 	}
 	if (!raised)
 		flushall();
+	/* Unregister may wait for a borrower. Keep both pipe ends and
+	 * the saved pipeline streams under cancellation cleanup until it returns. */
+	ashell_unregister_owned_streams(&registration);
 	pthread_cleanup_pop(0);
 	thread_stdout = old_stdout;
 	handler = savehandler;
@@ -1397,7 +1400,6 @@ evalbackcmd(union node *n, struct backcmd *result)
 		discard_pipeline_streams();
 		exchange(streams.pending);
 	}
-	ashell_unregister_owned_streams(&registration);
 	fclose(capture);
 	unwindredir(redir_stop);
 	unwindfiles(file_stop);

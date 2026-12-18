@@ -560,20 +560,24 @@ openhere(union node *redir)
 	/* ios_system fork reserves a PID without starting a pipe writer. */
 	if (len > PIPESIZE) {
 		FILE *file = tmpfile();
-		int fd, error;
+		struct pending_redirs pending = { .fd = { -1, -1, -1 } };
+		int fd, error, cancelstate;
 
 		if (!file)
 			sh_error("cannot create here document: %s", strerror(errno));
-		fd = fcntl(fileno(file), F_DUPFD_CLOEXEC, 10);
-		error = errno;
+		/* Hand off the anonymous file to the private descriptor before
+		 * allowing cancellation during the potentially long write. */
+		pthread_cleanup_push(close_pending_redirs, &pending);
+		pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+		pending.fd[0] = fd = fcntl(fileno(file), F_DUPFD_CLOEXEC, 10);
+		error = fd < 0 ? errno : 0;
 		fclose(file);
-		if (fd < 0)
-			sh_error("cannot keep here document input private: %s", strerror(error));
-		if (xwrite(fd, p, len) || lseek(fd, 0, SEEK_SET) < 0) {
-			error = errno;
-			close(fd);
+		pthread_setcancelstate(cancelstate, NULL);
+		if (fd >= 0 && (xwrite(fd, p, len) || lseek(fd, 0, SEEK_SET) < 0))
+			error = errno ? errno : EIO;
+		pthread_cleanup_pop(error != 0);
+		if (error)
 			sh_error("cannot prepare here document: %s", strerror(error));
-		}
 		return fd;
 	}
 #endif
