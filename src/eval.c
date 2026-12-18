@@ -384,6 +384,18 @@ socket_exec_command(char **argv, char **envp)
 	return status;
 }
 
+static void
+pipeline_exec_command(char **argv, char **envp)
+{
+	/* ios_fork holds the PID lock until exec registers the command.
+	 * A missing reader must never reserve a PID. */
+	if (pipeline_job && pipeline_job->pid < 0) {
+		pipeline_job->pid = ios_fork();
+		pipeline_job->previous = socket_foreground_pid(pipeline_job->pid);
+	}
+	ios_execve(argv[0], argv, envp);
+}
+
 struct compound_redirection {
 	FILE *input, *output, *error;
 	FILE *borrowed_stdin, *borrowed_stdout, *borrowed_stderr;
@@ -930,7 +942,8 @@ eval_pipeline_producer(struct nodelist **commands, int flags)
 	RESTOREINT(saveint);
 	// Publish EOF on success, command-not-found, shell exceptions and cancellation.
 	pthread_cleanup_pop(1);
-	if (raised && exception != EXPIPE)
+	/* Completion of an exec belongs to this stage, like a closed pipe. */
+	if (raised && exception != EXPIPE && exception != EXEND)
 		longjmp(saved_handler->loc, raised);
 }
 #endif
@@ -1328,6 +1341,7 @@ evalcommand(union node *cmd, int flags)
 	int vlocal;
 #if TARGET_OS_IPHONE
 	char* argv_0;
+	int pipeline_exec;
 	int report_missing = 0;
 #endif
 
@@ -1401,6 +1415,13 @@ evalcommand(union node *cmd, int flags)
 			vflags = VEXPORT;
 	}
 
+#if TARGET_OS_IPHONE
+	pipeline_exec = (flags & EV_NOFORK) && execcmd && argc > 1;
+	if (pipeline_exec) {
+		vlocal = 1;
+		execcmd = 0;
+	}
+#endif
 	localvar_stop = pushlocalvars(vlocal);
 
 	/* Reserve one extra spot at the front for shellexec. */
@@ -1546,13 +1567,7 @@ bail:
 			break;
 		} else {
 			char** localEnvironment = listvars(0,VUNSET,NULL);
-			/* ios_fork holds the PID lock until exec registers the command.
-			 * A missing reader must never reserve a PID. */
-			if (pipeline_job && pipeline_job->pid < 0) {
-				pipeline_job->pid = ios_fork();
-				pipeline_job->previous = socket_foreground_pid(pipeline_job->pid);
-			}
-			ios_execve(argv[0], argv, localEnvironment);
+			pipeline_exec_command(argv, localEnvironment);
 			stunalloc(localEnvironment);
 			break;
 		}
@@ -1573,6 +1588,15 @@ bail:
 #endif
 
 	case CMDBUILTIN:
+#if TARGET_OS_IPHONE
+		if (pipeline_exec) {
+			/* Let ios_system take the pending pipe before evaluating the
+			 * producer. The enclosing pipeline owns the wait and status. */
+			pipeline_exec_command(argv + 1, environment());
+			exitstatus = 0;
+			break;
+		}
+#endif
 		if (evalbltin(cmdentry.u.cmd, argc, argv, flags) &&
 		    !(exception == EXERROR && spclbltin <= 0)) {
 raise:

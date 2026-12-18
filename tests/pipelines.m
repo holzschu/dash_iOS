@@ -36,6 +36,7 @@ int pipeline_first_main(int argc, char **argv) {
     ssize_t length = getline(&line, &capacity, thread_stdin);
     int status = length > 0 && fwrite(line, 1, length, thread_stdout) == (size_t)length ? 0 : 1;
     free(line);
+    if (!status && argc == 2 && !strcmp(argv[1], "seven")) return 7;
     return status;
 }
 
@@ -150,10 +151,41 @@ int main(int argc, char **argv) {
         bool substituteChild = !strcmp(argv[2], "substitute-child");
         bool substituteExit = !strcmp(argv[2], "substitute-exit");
         bool substituteError = !strcmp(argv[2], "substitute-error");
+        bool directExecZero = !strcmp(argv[2], "direct-exec-zero");
+        bool directExecSeven = !strcmp(argv[2], "direct-exec-seven");
         bool descriptorCase = needsInputFiles || fileExec || pipeExec || closedDup ||
             pipelineDup || subshellOutput || substituteChild || substituteExit || substituteError ||
+            directExecZero || directExecSeven || !strncmp(argv[2], "pipeline-exec-", 14) ||
             !strcmp(argv[2], "closed-stdout");
-        if (substituteChild || substituteExit) {
+        if (!strcmp(argv[2], "pipeline-exec-producer")) {
+            script = "exec envprobe zero | first-line; printf ':%s:tail' \"$?\"";
+            expected = "ok:0:tail";
+        } else if (!strcmp(argv[2], "pipeline-exec-substitution")) {
+            script = "value=$(exec envprobe zero | first-line; printf tail); printf '<%s>:%s\\n' \"$value\" \"$?\"";
+            expected = "<oktail>:0\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-producer-seven")) {
+            script = "(exec envprobe seven; printf unreachable) | first-line; printf ':%s:tail' \"$?\"";
+            expected = "ok:0:tail";
+        } else if (!strcmp(argv[2], "pipeline-exec-last-zero")) {
+            script = "set -e; FOO=outer; false && :; printf 'pipe\\n' | FOO=inner exec first-line 3<&0 <&3; "
+                     "printf '%s:%s:tail\\n' \"$?\" \"$FOO\"; "
+                     "if { read -r line <&3; } 2>/dev/null; then exit 4; else [ \"$?\" -eq 2 ]; fi";
+            expected = "pipe\n0:outer:tail\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-last-seven")) {
+            script = "value=$(printf 'pipe\\n' | exec first-line seven); printf '<%s>:%s\\n' \"$value\" \"$?\"";
+            expected = "<pipe>:7\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-errexit")) {
+            script = "set -e; printf 'pipe\\n' | exec first-line seven; printf unreachable";
+            expected = "pipe\n";
+            expectedStatus = 7;
+        } else if (!strcmp(argv[2], "pipeline-exec-middle")) {
+            script = "printf 'pipe\\n' | exec first-line | first-line; printf '%s:tail\\n' \"$?\"";
+            expected = "pipe\n0:tail\n";
+        } else if (directExecZero || directExecSeven) {
+            script = directExecSeven ? "exec envprobe seven; printf unreachable" : "exec envprobe zero; printf unreachable";
+            expected = "ok";
+            expectedStatus = directExecSeven ? 7 : 0;
+        } else if (substituteChild || substituteExit) {
             script = substituteExit ?
                 "value=$(eval 'exec envprobe seven; printf unreachable')\nprintf '<%s>:%s\\n' \"$value\" \"$?\"" :
                 "value=$(exec envprobe zero; printf unreachable); printf '<%s>:%s\\n' \"$value\" \"$?\"";
