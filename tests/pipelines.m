@@ -142,7 +142,8 @@ int main(int argc, char **argv) {
         bool compoundExec = !strcmp(argv[2], "compound-exec-stdin");
         bool compoundDup = !strcmp(argv[2], "compound-dup-stdin");
         bool closedDup = !strcmp(argv[2], "compound-dup-closed");
-        bool needsInputFiles = subshellExec || substitutionExec || compoundExec || compoundDup;
+        bool producerScope = !strcmp(argv[2], "pipeline-exec-producer-scope");
+        bool needsInputFiles = subshellExec || substitutionExec || compoundExec || compoundDup || producerScope;
         bool fileExec = !strcmp(argv[2], "exec-stdin-file");
         bool pipeExec = !strcmp(argv[2], "exec-stdin-pipe");
         bool pipelineDup = !strcmp(argv[2], "pipeline-dup-stdin");
@@ -153,11 +154,46 @@ int main(int argc, char **argv) {
         bool substituteError = !strcmp(argv[2], "substitute-error");
         bool directExecZero = !strcmp(argv[2], "direct-exec-zero");
         bool directExecSeven = !strcmp(argv[2], "direct-exec-seven");
-        bool descriptorCase = needsInputFiles || fileExec || pipeExec || closedDup ||
+        bool execProducerRedirect = !strcmp(argv[2], "pipeline-exec-producer-redirect");
+        bool execConsumerRedirect = !strcmp(argv[2], "pipeline-exec-consumer-redirect");
+        bool execDirectRedirect = !strcmp(argv[2], "direct-exec-redirect");
+        bool execMiddleRedirect = !strcmp(argv[2], "pipeline-exec-middle-redirect");
+        bool execProducerMissing = !strcmp(argv[2], "pipeline-exec-producer-missing");
+        bool execConsumerMissing = !strcmp(argv[2], "pipeline-exec-consumer-missing");
+        bool descriptorCase = needsInputFiles || fileExec || pipeExec || closedDup || execDirectRedirect ||
             pipelineDup || subshellOutput || substituteChild || substituteExit || substituteError ||
             directExecZero || directExecSeven || !strncmp(argv[2], "pipeline-exec-", 14) ||
             !strcmp(argv[2], "closed-stdout");
-        if (!strcmp(argv[2], "pipeline-exec-producer")) {
+        if (!strcmp(argv[2], "pipeline-exec-prefix")) {
+            script = "FOO=outer; FOO=inner exec envprobe | first-line; printf '%s:%s:tail\\n' \"$?\" \"$FOO\"";
+            expected = "inner\n0:outer:tail\n";
+        } else if (producerScope) {
+            script = "FOO=outer; before=$(pwd -P); exec 7<\"$PATH/outer\" || exit 3; "
+                     "{ FOO=inner; cd \"$PATH\" && [ -f first-line ] || exit 4; "
+                     "exec 7<\"$PATH/inner\"; read -r line <&7 && printf '%s:%s\\n' \"$FOO\" \"$line\"; } | first-line || exit 5; "
+                     "[ \"$(pwd -P)\" = \"$before\" ] || exit 6; read -r line <&7 && printf '%s:%s:tail\\n' \"$FOO\" \"$line\"";
+            expected = "inner:inner\nouter:outer:tail\n";
+        } else if (execProducerRedirect) {
+            script = "exec first-line <\"$PATH/missing-redirect\" | first-line; printf '%s:tail\\n' \"$?\"";
+            expected = "1:tail\n";
+        } else if (execConsumerRedirect) {
+            script = "printf x | exec first-line 7<&0 <\"$PATH/missing-redirect\"; printf '%s:tail\\n' \"$?\"; "
+                     "if { read -r line <&7; } 2>/dev/null; then exit 4; else [ \"$?\" -eq 2 ]; fi";
+            expected = "2:tail\n";
+        } else if (execMiddleRedirect) {
+            script = "set -e; printf x | exec first-line <\"$PATH/missing-redirect\" | envprobe zero; printf ':%s:tail' \"$?\"";
+            expected = "ok:0:tail";
+        } else if (execDirectRedirect) {
+            script = "exec first-line <\"$PATH/missing-redirect\"; printf unreachable";
+            expected = "";
+            expectedStatus = 2;
+        } else if (execProducerMissing) {
+            script = "exec absent-exec-505 | first-line; printf '%s:tail\\n' \"$?\"";
+            expected = "1:tail\n";
+        } else if (execConsumerMissing) {
+            script = "printf x | exec absent-exec-505; printf '%s:tail\\n' \"$?\"";
+            expected = "127:tail\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-producer")) {
             script = "exec envprobe zero | first-line; printf ':%s:tail' \"$?\"";
             expected = "ok:0:tail";
         } else if (!strcmp(argv[2], "pipeline-exec-substitution")) {
@@ -404,6 +440,16 @@ int main(int argc, char **argv) {
             if (diagnosticLength)
                 dprintf(STDERR_FILENO, "Exec substitution diagnostic: [%s]\n", diagnostic);
             passed = passed && (substituteError ? strstr(diagnostic, "1bad") != NULL : diagnosticLength == 0);
+        }
+        if (execProducerRedirect || execConsumerRedirect || execMiddleRedirect || execDirectRedirect ||
+            execProducerMissing || execConsumerMissing) {
+            rewind(error);
+            char diagnostic[PATH_MAX + 128] = {0};
+            fread(diagnostic, 1, sizeof diagnostic - 1, error);
+            dprintf(STDERR_FILENO, "Exec diagnostic: [%s]\n", diagnostic);
+            passed = passed && ((execProducerMissing || execConsumerMissing) ?
+                strstr(diagnostic, "absent-exec-505: command not found") != NULL :
+                strstr(diagnostic, "cannot open ") && strstr(diagnostic, "/missing-redirect:"));
         }
         if (closedDup) {
             rewind(error);

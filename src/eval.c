@@ -72,6 +72,7 @@
 extern int ashell_register_owned_streams(FILE *, FILE *, FILE *, void **);
 extern void ashell_unregister_owned_streams(void **);
 #define EV_NOFORK 4 /* don't wait after starting a command -- required for pipes */
+#define EV_PIPE_PRODUCER 8 /* a simple command in the pipeline's inline producer */
 #include <fcntl.h>
 #include "cd.h"
 #define EXPIPE 5 /* End only the inline producer after its pipe loses the reader. */
@@ -907,6 +908,8 @@ eval_pipeline_producer(struct nodelist **commands, int flags)
 	struct cmdentry entry;
 	union node *command = commands[0]->n;
 	int owned = 0;
+	volatile int directory_scope = 0;
+	int direrr = 0;
 	int saveint;
 	int raised;
 	/* Let ios_system own a simple external producer's pending pipe. Activating
@@ -929,19 +932,33 @@ eval_pipeline_producer(struct nodelist **commands, int flags)
 	raised = setjmp(frame.loc);
 	if (!raised) {
 		handler = &frame;
-		evaltree(commands[0]->n, flags & ~EV_NOFORK);
+		if (!owned) {
+			INTOFF;
+			pushdir();
+			directory_scope = 1;
+			INTON;
+			pushsubshellvars();
+			pushsubshellredir();
+		}
+		if (command->type == NCMD)
+			flags |= EV_PIPE_PRODUCER;
+		evaltree(command, flags & ~EV_NOFORK);
 	}
 	handler = saved_handler;
 	INTOFF;
 	unwindredir(redir_stop);
 	unwindfiles(file_stop);
 	unwindlocalvars(localvar_stop);
+	if (directory_scope)
+		direrr = popdir();
 	popstackmark(&smark);
 	evalskip = saveevalskip;
 	loopnest = saveloopnest;
 	RESTOREINT(saveint);
 	// Publish EOF on success, command-not-found, shell exceptions and cancellation.
 	pthread_cleanup_pop(1);
+	if (direrr)
+		sh_error("cannot restore pipeline producer directory");
 	/* Completion of an exec belongs to this stage, like a closed pipe. */
 	if (raised && exception != EXPIPE && exception != EXEND)
 		longjmp(saved_handler->loc, raised);
@@ -1079,7 +1096,8 @@ evalpipe(union node *n, int flags)
 			pending_write = pip[1];
 			// Create stdin for the command:
 			ios_dup2(pip[0], STDIN_FILENO); // sets child_stdin
-			int result = evaltree(lplist[j]->n, flags | EV_NOFORK);
+			/* The pipeline's final status controls errexit. */
+			int result = evaltree(lplist[j]->n, flags | EV_NOFORK | EV_TESTED);
 			if (j == pipelen - 1 && job.pid < 0)
 				last_status = result;
 			discard_pipeline_streams();
@@ -1453,7 +1471,11 @@ evalcommand(union node *cmd, int flags)
 bail:
 		exitstatus = status;
 
-		/* We have a redirection error. */
+#if TARGET_OS_IPHONE
+		/* A redirection error ends this exec stage of the pipeline. */
+		if (pipeline_exec || (execcmd && (flags & EV_PIPE_PRODUCER)))
+			goto out;
+#endif
 		if (spclbltin > 0)
 			exraise(EXERROR);
 
