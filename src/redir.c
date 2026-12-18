@@ -602,13 +602,19 @@ openhere(union node *redir)
 	if (len <= PIPESIZE) {
 #if TARGET_OS_IPHONE
 		struct pending_redirs pending = { .fd = { pip[0], pip[1], -1 } };
+		int cancelstate;
 		pthread_cleanup_push(close_pending_redirs, &pending);
-#endif
 		xwrite(pip[1], p, len);
-#if TARGET_OS_IPHONE
+		pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+		close(pip[1]);
+		pending.fd[1] = -1;
+		pthread_setcancelstate(cancelstate, NULL);
 		pthread_cleanup_pop(0);
-#endif
+		return pip[0];
+#else
+		xwrite(pip[1], p, len);
 		goto out;
+#endif
 	}
 
 	if (forkshell((struct job *)NULL, (union node *)NULL, FORK_NOJOB) == 0) {
@@ -623,7 +629,9 @@ openhere(union node *redir)
 		xwrite(pip[1], p, len);
 		_exit(0);
 	}
+#if !TARGET_OS_IPHONE
 out:
+#endif
 	close(pip[1]);
 	return pip[0];
 }
