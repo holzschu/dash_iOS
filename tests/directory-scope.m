@@ -28,6 +28,13 @@ static BOOL waitFor(dispatch_semaphore_t semaphore)
 int directory_scope_gate(int argc, char **argv)
 {
     if (argc != 2) return 2;
+    if (!strcmp(argv[1], "search-only")) {
+        if (chmod(".", 0111) || access(".", X_OK) || !access(".", R_OK)) {
+            dprintf(STDERR_FILENO, "Fixture must be searchable and unreadable\n");
+            return 1;
+        }
+        return 0;
+    }
     if (!strcmp(argv[1], "a-left")) {
         dprintf(STDERR_FILENO, "a left\n");
         dispatch_semaphore_signal(resumeScope[1]);
@@ -115,10 +122,28 @@ static NSString *commandFor(NSString *slot)
          "[ -f outside ] || exit 14; printf \"%@ outside\\n\"; scope-gate %@-left'", slot, slot, slot, slot, slot, slot];
 }
 
+static int searchOnly(NSString *root)
+{
+    struct shell_run run = {.session = "search-only"};
+    if (!prepare(&run, root)) return 2;
+    joinMainThread = false;
+    launch(&run,
+        @"dash -c 'destination=\"$PWD/b\"; cd a && scope-gate search-only && "
+         "[ -f a-inside ] || exit 10; "
+         "(cd \"$destination\" || exit 11; [ -f b-inside ] || exit 12; "
+         "printf \"inside\\n\"); status=$?; "
+         "[ \"$status\" -eq 0 ] || exit \"$status\"; "
+         "[ -f a-inside ] || exit 13; printf \"restored\\n\"'");
+    BOOL passed = finish(&run, "inside\nrestored\n");
+    if (chmod([root stringByAppendingPathComponent:@"a"].fileSystemRepresentation, 0700)) return 2;
+    return passed ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        if (argc != 2) return 2;
+        BOOL searchOnlyScenario = argc == 3 && !strcmp(argv[2], "search-only");
+        if (argc != 2 && !searchOnlyScenario) return 2;
         alarm(20);
         NSFileManager *files = NSFileManager.defaultManager;
         NSURL *original = [NSURL fileURLWithPath:files.currentDirectoryPath isDirectory:YES];
@@ -137,6 +162,13 @@ int main(int argc, char **argv)
         initializeEnvironment();
         if (addCommandList([NSString stringWithUTF8String:argv[1]])) return 2;
         replaceCommand(@"scope-gate", @"directory_scope_gate", false);
+        if (searchOnlyScenario) {
+            int result = searchOnly(root);
+            ios_setDirectoryURL(original);
+            if (![files removeItemAtPath:root error:NULL]) return 2;
+            alarm(0);
+            return result;
+        }
         struct shell_run runs[2] = {{.session = "scope-a"}, {.session = "scope-b"}};
         for (int i = 0; i < 2; ++i) {
             entered[i] = dispatch_semaphore_create(0);

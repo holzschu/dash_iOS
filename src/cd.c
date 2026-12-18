@@ -241,6 +241,11 @@ docd(const char *dest, int flags)
 #if TARGET_OS_IPHONE
 	if (dirscope && dirscope->fd < 0) {
 		int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#ifdef O_SEARCH
+		/* A searchable cwd need not be readable. */
+		if (fd < 0 && errno == EACCES)
+			fd = open(".", O_SEARCH | O_DIRECTORY | O_CLOEXEC);
+#endif
 		if (fd < 0) {
 			err = -1;
 			goto out;
