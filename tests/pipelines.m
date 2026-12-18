@@ -264,6 +264,13 @@ int main(int argc, char **argv) {
             script = "printf x | exec </dev/null; status=$?; "
                      "read -r line && printf '%s:%s:tail\\n' \"$status\" \"$line\"";
             expected = "0:caller input:tail\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-closed-error")) {
+            script = "{ printf 'pipe\\n' | first-line; } 2>&-";
+            expected = "pipe\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-reader-closed-error")) {
+            script = "printf 'pipe\\n' | { :; first-line seven 2>&-; }";
+            expected = "pipe\n";
+            expectedStatus = 7;
         } else if (!strcmp(argv[2], "pipeline-exec-reader-after-builtin")) {
             script = "printf 'pipe\\n' | { :; first-line seven; }";
             expected = "pipe\n";

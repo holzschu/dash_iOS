@@ -1262,9 +1262,11 @@ evalpipe(union node *n, int flags)
 		 * pane's cancellation target and mode only after that consumer exits. */
 		discard_pipeline_streams();
 		if (setup.writer >= 0) {
-			int writer = setup.writer;
+			int cancelstate;
+			pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+			close(setup.writer);
 			setup.writer = -1;
-			close(writer);
+			pthread_setcancelstate(cancelstate, NULL);
 		}
 		if (job.pid >= 0) {
 			int result = pipeline_waitpid(job.pid);
