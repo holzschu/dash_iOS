@@ -136,8 +136,16 @@ int main(int argc, char **argv) {
         bool substitutionExec = !strcmp(argv[2], "substitution-exec-stdin");
         bool compoundExec = !strcmp(argv[2], "compound-exec-stdin");
         bool needsInputFiles = subshellExec || substitutionExec || compoundExec;
-        bool descriptorCase = needsInputFiles || !strcmp(argv[2], "closed-stdout");
-        if (subshellExec) {
+        bool fileExec = !strcmp(argv[2], "exec-stdin-file");
+        bool pipeExec = !strcmp(argv[2], "exec-stdin-pipe");
+        bool descriptorCase = needsInputFiles || fileExec || pipeExec || !strcmp(argv[2], "closed-stdout");
+        if (fileExec) {
+            script = "exec <\"$PATH/two-lines\" || exit 3; first-line || exit 4; first-line";
+            expected = "one\ntwo\n";
+        } else if (pipeExec) {
+            script = "exec <<'INPUT'\none\ntwo\nINPUT\nfirst-line || exit 4; first-line";
+            expected = "one\ntwo\n";
+        } else if (subshellExec) {
             script = "exec <\"$PATH/outer\" || exit 3; "
                      "(exec <\"$PATH/inner\" || exit 4; read -r line && printf '%s\\n' \"$line\") || exit 5; "
                      "read -r line && printf '%s\\n' \"$line\"";
@@ -260,6 +268,12 @@ int main(int argc, char **argv) {
             if (!outer || !inner || fputs("outer\n", outer) == EOF ||
                 fputs("inner\n", inner) == EOF || fclose(outer) || fclose(inner)) return 2;
         }
+        char twoLinesPath[PATH_MAX];
+        if (fileExec) {
+            snprintf(twoLinesPath, sizeof twoLinesPath, "%s/two-lines", markerDirectory);
+            FILE *lines = fopen(twoLinesPath, "w");
+            if (!lines || fputs("one\ntwo\n", lines) == EOF || fclose(lines)) return 2;
+        }
         ios_setenv("PATH", markerDirectory, 1);
         FILE *input = tmpfile(), *output = tmpfile(), *error = tmpfile();
         if (!input || !output || !error) return 2;
@@ -335,6 +349,7 @@ int main(int argc, char **argv) {
             unlink(outerPath);
             unlink(innerPath);
         }
+        if (fileExec) unlink(twoLinesPath);
         rmdir(markerDirectory);
         return passed ? 0 : 1;
     }

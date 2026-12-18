@@ -646,6 +646,13 @@ open_exec_stdin(void)
 	}
 	if (!stream)
 		sh_error("0: %s", strerror(errno));
+	/* Each command closes its own wrapper. A nonseekable input cannot
+	 * return bytes that stdio read ahead but the command never consumed. */
+	if (fd >= 0 && lseek(fd, 0, SEEK_CUR) < 0 &&
+	    setvbuf(stream, NULL, _IONBF, 0) != 0) {
+		fclose(stream);
+		sh_error("0: cannot disable buffering on exec input");
+	}
 	return stream;
 }
 
