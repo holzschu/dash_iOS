@@ -62,6 +62,7 @@
 #include "cd.h"
 #if TARGET_OS_IPHONE
 #include <fcntl.h>
+#include <pthread.h>
 #include "ios_error.h"
 #endif
 
@@ -98,25 +99,40 @@ int
 popdir(void)
 {
 	struct dirscope *scope = dirscope;
-	int err;
+	int cancelstate, err;
 
-	dirscope = scope->prev;
-	if (scope->fd < 0)
+	if (scope->fd < 0) {
+		dirscope = scope->prev;
 		return 0;
+	}
+
+	/* A cancelled close must not strand an already unlinked scope. */
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
+	dirscope = scope->prev;
 	err = fchdir(scope->fd);
 	close(scope->fd);
 	if (err) {
 		ckfree(scope->logical);
-		return err;
+	} else {
+		if (physdir != nullstr && physdir != curdir)
+			ckfree(physdir);
+		if (curdir != nullstr)
+			ckfree(curdir);
+		curdir = scope->logical;
+		physdir = nullstr;
+		hashcd();
 	}
-	if (physdir != nullstr && physdir != curdir)
-		ckfree(physdir);
-	if (curdir != nullstr)
-		ckfree(curdir);
-	curdir = scope->logical;
-	physdir = nullstr;
-	hashcd();
-	return 0;
+	pthread_setcancelstate(cancelstate, NULL);
+	return err;
+}
+
+void
+unwinddirs(void *unused)
+{
+	(void)unused;
+	/* Cancellation skips the stack marks that own these scopes. */
+	while (dirscope)
+		popdir();
 }
 #endif
 

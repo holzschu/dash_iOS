@@ -92,7 +92,9 @@ main(int argc, char **argv)
 	int status;
 
 	pthread_cleanup_push(close_shell_redirs, NULL);
+	pthread_cleanup_push(unwinddirs, NULL);
 	status = dash_main(argc, argv);
+	pthread_cleanup_pop(0);
 	pthread_cleanup_pop(1);
 	return status;
 }

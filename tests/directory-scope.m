@@ -1,6 +1,7 @@
-// Exercise overlapping inline directory scopes through catalog-routed Dash.
+// Exercise inline directory scopes through catalog-routed Dash.
 #import <Foundation/Foundation.h>
 #import <ios_system/ios_system.h>
+#include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -72,8 +73,8 @@ static BOOL prepare(struct shell_run *run, NSString *root)
     ios_switchSession(run->session);
     ios_setDirectoryURL([NSURL fileURLWithPath:root isDirectory:YES]);
     ios_setenv("PATH", root.fileSystemRepresentation, 1);
-    run->input = tmpfile();
-    run->output = tmpfile();
+    if (!run->input) run->input = tmpfile();
+    if (!run->output) run->output = tmpfile();
     run->error = tmpfile();
     if (!run->input || !run->output || !run->error ||
         ashell_register_owned_streams(run->input, run->output, run->error, &run->owner)) return NO;
@@ -139,11 +140,73 @@ static int searchOnly(NSString *root)
     return passed ? 0 : 1;
 }
 
+static int openDescriptors(void)
+{
+    int count = 0;
+    for (int fd = 0; fd < 256; ++fd)
+        if (fcntl(fd, F_GETFD) >= 0) ++count;
+    return count;
+}
+
+static BOOL cwdMatches(NSString *path)
+{
+    struct stat cwd, expected;
+    return !stat(".", &cwd) && !stat(path.fileSystemRepresentation, &expected) &&
+        cwd.st_dev == expected.st_dev && cwd.st_ino == expected.st_ino;
+}
+
+static int cancelScopes(NSString *root)
+{
+    int input[2], output[2];
+    if (pipe(input) || pipe(output)) return 2;
+    struct shell_run run = {
+        .session = "cancel",
+        .input = fdopen(input[0], "r"),
+        .output = fdopen(output[1], "w"),
+    };
+    FILE *ready = fdopen(output[0], "r");
+    if (!run.input || !run.output || !ready || !prepare(&run, root)) return 2;
+    int before = openDescriptors();
+    joinMainThread = false;
+    // Leave cwd restoration to Dash so ios_system cannot mask a leak.
+    backgroundCommandList = @[@"dash *"];
+    launch(&run, @"dash -c 'cd a && (cd .. && (cd b && printf \"ready\\n\" && read -r line))'");
+    char marker[16];
+    if (!fgets(marker, sizeof marker, ready) || strcmp(marker, "ready\n") ||
+        !cwdMatches([root stringByAppendingPathComponent:@"b"])) {
+        dprintf(STDERR_FILENO, "cancel: nested scope did not reach its blocking read\n");
+        return 2;
+    }
+
+    if (ashell_cancel_owned_streams(run.owner)) return 2;
+    ios_waitpid(run.pid);
+    ashell_wait_owned_streams(run.owner);
+    NSString *expected = [root stringByAppendingPathComponent:@"a"];
+    BOOL restored = cwdMatches(expected);
+    if (!restored)
+        dprintf(STDERR_FILENO, "cancel: cwd=[%s] expected=[%s]\n",
+                NSFileManager.defaultManager.currentDirectoryPath.fileSystemRepresentation,
+                expected.fileSystemRepresentation);
+    int after = openDescriptors();
+    BOOL passed = restored && before == after;
+    dprintf(STDERR_FILENO, "cancel: cwd=%s fd=%d/%d %s\n",
+            restored ? "restored" : "changed", before, after, passed ? "PASS" : "FAIL");
+    ashell_unregister_owned_streams(&run.owner);
+    ios_setStreams(stdin, stdout, stderr);
+    fclose(run.input);
+    fclose(run.output);
+    fclose(run.error);
+    fclose(ready);
+    close(input[1]);
+    return passed ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
         BOOL searchOnlyScenario = argc == 3 && !strcmp(argv[2], "search-only");
-        if (argc != 2 && !searchOnlyScenario) return 2;
+        BOOL cancelScenario = argc == 3 && !strcmp(argv[2], "cancel");
+        if (argc != 2 && !searchOnlyScenario && !cancelScenario) return 2;
         alarm(20);
         NSFileManager *files = NSFileManager.defaultManager;
         NSURL *original = [NSURL fileURLWithPath:files.currentDirectoryPath isDirectory:YES];
@@ -162,8 +225,8 @@ int main(int argc, char **argv)
         initializeEnvironment();
         if (addCommandList([NSString stringWithUTF8String:argv[1]])) return 2;
         replaceCommand(@"scope-gate", @"directory_scope_gate", false);
-        if (searchOnlyScenario) {
-            int result = searchOnly(root);
+        if (searchOnlyScenario || cancelScenario) {
+            int result = cancelScenario ? cancelScopes(root) : searchOnly(root);
             ios_setDirectoryURL(original);
             if (![files removeItemAtPath:root error:NULL]) return 2;
             alarm(0);
