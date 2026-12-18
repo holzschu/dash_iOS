@@ -1299,13 +1299,17 @@ cancel_substitution(void *argument)
 	thread_stdout = streams->output;
 	if (streams->exchange) {
 		discard_pipeline_streams();
-		streams->exchange(streams->pending);
-		discard_pipeline_streams();
+		if (streams->capture) {
+			streams->exchange(streams->pending);
+			discard_pipeline_streams();
+		}
 	}
-	ashell_unregister_owned_streams(streams->registration);
-	/* Nobody will read buffered output after cancellation. */
-	fpurge(streams->capture);
-	fclose(streams->capture);
+	if (streams->capture) {
+		ashell_unregister_owned_streams(streams->registration);
+		/* Nobody will read buffered output after cancellation. */
+		fpurge(streams->capture);
+		fclose(streams->capture);
+	}
 	close(streams->reader);
 }
 #endif
@@ -1375,6 +1379,7 @@ evalbackcmd(union node *n, struct backcmd *result)
 	/* In a pipeline such as "producer | case $(...) in ...", the
 	 * pending endpoints belong to the selected command, not the capture. */
 	void (*exchange)(FILE **) = dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams");
+	int cancelstate, direrr;
 	struct substitution_streams streams = {
 		old_stdout, capture, pip[0], &registration, exchange, {NULL, NULL, NULL}
 	};
@@ -1401,7 +1406,9 @@ evalbackcmd(union node *n, struct backcmd *result)
 	/* Unregister may wait for a borrower. Keep both pipe ends and
 	 * the saved pipeline streams under cancellation cleanup until it returns. */
 	ashell_unregister_owned_streams(&registration);
-	pthread_cleanup_pop(0);
+	/* Finish the stream handoff as one step. If a pending cancellation
+	 * fires on re-enable, cleanup still owns the reader. */
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancelstate);
 	thread_stdout = old_stdout;
 	handler = savehandler;
 	if (exchange) {
@@ -1409,12 +1416,16 @@ evalbackcmd(union node *n, struct backcmd *result)
 		exchange(streams.pending);
 	}
 	fclose(capture);
+	streams.capture = NULL;
 	unwindredir(redir_stop);
 	unwindfiles(file_stop);
 	unwindlocalvars(localvar_stop);
 	freeparam(&shellparam);
 	shellparam = saveparam;
-	if (popdir()) {
+	direrr = popdir();
+	pthread_setcancelstate(cancelstate, NULL);
+	pthread_cleanup_pop(0);
+	if (direrr) {
 		close(pip[0]);
 		sh_error("cannot restore command substitution directory");
 	}
