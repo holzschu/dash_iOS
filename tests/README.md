@@ -34,7 +34,7 @@ done
 With an ios_system framework exporting `ios_exchangeChildStreams`, also run:
 
 ```sh
-for scenario in nested-case pipeline-dup-stdin pipeline-exec-last-zero pipeline-exec-group-file pipeline-exec-group-heredoc pipeline-exec-closed-stdin-read; do
+for scenario in nested-case pipeline-dup-stdin pipeline-exec-last-zero pipeline-exec-group-file pipeline-exec-group-heredoc pipeline-exec-closed-stdin-read pipeline-exec-stage-file; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/pipelines" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```
@@ -58,6 +58,8 @@ In `nested-case`, the middle stage expands a command substitution before choosin
 `pipeline-exec-prefix` and `pipeline-exec-producer-scope` check the child command environment and restoration of caller variables, directory and fd 7. The producer, middle and consumer redirect cases require a missing-input diagnostic and pipeline continuation according to the final stage status. The compound redirect cases check that a failed `exec` skips the rest of its group in the producer, middle or final stage while the outer list continues. `pipeline-exec-consumer-stdin` checks that an operandless `exec </dev/null` in the consumer leaves the caller able to read its original input. The missing-command cases require the runtime diagnostic and final stage statuses of 1 and 127. `direct-exec-redirect` checks that the same redirect failure ends a standalone shell with status 2.
 
 `pipeline-exec-closed-stdin` requires `printf x | { exec 0<&-; exec envprobe seven; }` to print `ok` and return 7 with unchanged descriptor counts. `pipeline-exec-closed-stdin-read` uses a native reader that requires `EBADF` from stdin and checks the same status and descriptor counts.
+
+`pipeline-exec-stage-file` gives the parent and the deferred stage distinct `exec` stdin files. The first two consumers must read the pipe, the stage that rebinds stdin must read its own file, and the final reader must still read the parent's file. The fixture checks exact stdout, status 0 and unchanged descriptor counts.
 
 `pipeline-exec-compound-reader` verifies that the reader gets its input, skips the remainder of its group after `exec`, and returns status 7 to the outer list. The positional-parameter cases exercise `shift` and `set --` in a producer and check the original caller arguments after normal completion and after an `exec` redirect error.
 

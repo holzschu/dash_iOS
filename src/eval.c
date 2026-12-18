@@ -1012,6 +1012,9 @@ eval_pipeline_stage(union node *command, int flags, struct pipeline_producer *pr
 			INTON;
 			pushsubshellvars();
 			pushsubshellredir();
+			/* A consumer starts with its pipeline input. */
+			if (!producer)
+				use_redirected_stdin();
 		}
 		status = evaltree(command, flags);
 	} else {

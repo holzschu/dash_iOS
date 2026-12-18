@@ -156,7 +156,8 @@ int main(int argc, char **argv) {
         bool compoundDup = !strcmp(argv[2], "compound-dup-stdin");
         bool closedDup = !strcmp(argv[2], "compound-dup-closed");
         bool producerScope = !strcmp(argv[2], "pipeline-exec-producer-scope");
-        bool needsInputFiles = subshellExec || substitutionExec || compoundExec || compoundDup || producerScope;
+        bool execStageFile = !strcmp(argv[2], "pipeline-exec-stage-file");
+        bool needsInputFiles = subshellExec || substitutionExec || compoundExec || compoundDup || producerScope || execStageFile;
         bool execGroupFile = !strcmp(argv[2], "pipeline-exec-group-file");
         bool execGroupHeredoc = !strcmp(argv[2], "pipeline-exec-group-heredoc");
         bool fileExec = execGroupFile || !strcmp(argv[2], "exec-stdin-file");
@@ -250,6 +251,13 @@ int main(int argc, char **argv) {
                      "printf x | { exec 0<&-; exec first-line closed; }";
             expected = "closedclosed";
             expectedStatus = 7;
+        } else if (execStageFile) {
+            script = "exec <\"$PATH/outer\"; "
+                     "printf 'pipe\\n' | { exec first-line; } || exit 3; "
+                     "printf 'pipe\\n' | exec first-line || exit 4; "
+                     "printf 'pipe\\n' | { exec <\"$PATH/inner\"; exec first-line; } || exit 5; "
+                     "first-line";
+            expected = "pipe\npipe\ninner\nouter\n";
         } else if (execConsumerStdin) {
             script = "printf x | exec </dev/null; status=$?; "
                      "read -r line && printf '%s:%s:tail\\n' \"$status\" \"$line\"";
