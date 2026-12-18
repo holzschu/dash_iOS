@@ -56,6 +56,7 @@
 #include "memalloc.h"
 #include "error.h"
 #if TARGET_OS_IPHONE
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/event.h>
 #include "ios_error.h"
@@ -174,6 +175,27 @@ struct pending_redirs {
 	volatile int fd[3];
 };
 
+/* Replacing a pending slot transfers its pipe end away from ios_system.
+ * Close it only if no remaining slot or active stream still refers to it. */
+static void
+discard_replaced_streams(void (*exchange)(FILE **), const struct pending_redirs *pending)
+{
+	FILE *child[3] = {NULL, NULL, NULL};
+
+	exchange(child);
+	for (int fd = 0; fd < 3; fd++) {
+		FILE *old = child[fd];
+
+		if (pending->fd[fd] < 0 || !old)
+			continue;
+		child[fd] = NULL;
+		if (old != child[0] && old != child[1] && old != child[2] &&
+		    old != thread_stdin && old != thread_stdout && old != thread_stderr)
+			fclose(old);
+	}
+	exchange(child);
+}
+
 static void
 close_pending_redirs(void *argument)
 {
@@ -203,6 +225,7 @@ redirect(union node *redir, int flags)
 	struct jmploc frame;
 	struct jmploc *saved_handler = handler;
 	int streams[3];
+	void (*exchange)(FILE **);
 	int raised;
 
 	if (!redir)
@@ -212,6 +235,18 @@ redirect(union node *redir, int flags)
 	streams[1] = fileno(thread_stdout);
 	streams[2] = fileno(thread_stderr);
 	INTOFF;
+	/* Pipe endpoints are staged before evaluating a consumer's redirects.
+	 * They are the initial sources, even before ios_system starts the child. */
+	exchange = dlsym(RTLD_DEFAULT, "ios_exchangeChildStreams");
+	if (exchange) {
+		FILE *child[3] = {NULL, NULL, NULL};
+
+		exchange(child);
+		for (int fd = 0; fd < 3; fd++)
+			if (child[fd])
+				streams[fd] = fileno(child[fd]);
+		exchange(child);
+	}
 	/* An expanded heredoc can dispatch commands while opening its input.
 	 * Keep earlier redirects out of ios_system's next-command streams. */
 	pthread_cleanup_push(close_pending_redirs, &pending);
@@ -269,6 +304,8 @@ redirect(union node *redir, int flags)
 			pending.fd[fd] = prepare_child_fd(fd, closed);
 		}
 	}
+	if (exchange)
+		discard_replaced_streams(exchange, &pending);
 	for (int fd = 0; fd < 3; fd++) {
 		if (pending.fd[fd] == INHERITED)
 			continue;

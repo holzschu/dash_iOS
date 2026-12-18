@@ -140,8 +140,22 @@ int main(int argc, char **argv) {
         bool needsInputFiles = subshellExec || substitutionExec || compoundExec || compoundDup;
         bool fileExec = !strcmp(argv[2], "exec-stdin-file");
         bool pipeExec = !strcmp(argv[2], "exec-stdin-pipe");
-        bool descriptorCase = needsInputFiles || fileExec || pipeExec || closedDup || !strcmp(argv[2], "closed-stdout");
-        if (compoundDup) {
+        bool pipelineDup = !strcmp(argv[2], "pipeline-dup-stdin");
+        bool subshellOutputExit = !strcmp(argv[2], "subshell-output-exit");
+        bool subshellOutput = subshellOutputExit || !strcmp(argv[2], "subshell-output");
+        bool descriptorCase = needsInputFiles || fileExec || pipeExec || closedDup ||
+            pipelineDup || subshellOutput || !strcmp(argv[2], "closed-stdout");
+        if (pipelineDup) {
+            script = "printf 'pipe\\n' | first-line 3<&0 <&3 || exit 3; "
+                     "read -r line && printf '%s\\n' \"$line\"";
+            expected = "pipe\ncaller input\n";
+        } else if (subshellOutput) {
+            script = subshellOutputExit ?
+                "(printf one; printf two; exit 7) >\"$PATH/subshell-output\"; "
+                "[ \"$?\" -eq 7 ] || exit 4; printf 'caller\\n'" :
+                "(printf one; printf two) >\"$PATH/subshell-output\" || exit 3; printf 'caller\\n'";
+            expected = "caller\n";
+        } else if (compoundDup) {
             script = "exec <\"$PATH/outer\" || exit 3; "
                      "{ read -r line <&3 && printf '%s\\n' \"$line\"; } 3<&0 || exit 4; "
                      "{ read -r line <&3 && printf '%s\\n' \"$line\"; } <\"$PATH/inner\" 3<&0";
@@ -288,7 +302,7 @@ int main(int argc, char **argv) {
         ios_setenv("PATH", markerDirectory, 1);
         FILE *input = tmpfile(), *output = tmpfile(), *error = tmpfile();
         if (!input || !output || !error) return 2;
-        if (inputRedirectError || compoundExec || compoundDup) {
+        if (inputRedirectError || compoundExec || compoundDup || pipelineDup) {
             if (fputs("caller input\n", input) == EOF) return 2;
             rewind(input);
         }
@@ -323,6 +337,16 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[2], "command-consumer") || !strncmp(argv[2], "pipeline-error-", 15)) {
             dprintf(2,"pipeline descriptors before=%d after=%d %s\n",descriptorsBefore,descriptorsAfter,descriptorsBefore==descriptorsAfter?"PASS":"FAIL");
             passed=passed&&descriptorsBefore==descriptorsAfter;
+        }
+        if (subshellOutput) {
+            NSString *path = [[NSString stringWithUTF8String:markerDirectory] stringByAppendingPathComponent:@"subshell-output"];
+            NSData *contents = [NSData dataWithContentsOfFile:path];
+            const char expectedFile[] = "onetwo";
+            BOOL exact = [contents isEqualToData:[NSData dataWithBytes:expectedFile length:sizeof expectedFile - 1]];
+            dprintf(STDERR_FILENO, "Subshell file: [%.*s]\n", (int)contents.length,
+                    contents.length ? (const char *)contents.bytes : "");
+            passed = passed && exact;
+            if (unlink(path.fileSystemRepresentation)) passed = NO;
         }
         if (closedDup) {
             rewind(error);

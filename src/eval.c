@@ -787,8 +787,9 @@ evalsubshell(union node *n, int flags)
 		pushsubshellvars();
 		pushsubshellredir();
 		loopnest = 0;
-		status = redirectsafe(n->nredir.redirect, REDIR_PUSH);
-		if (!status)
+		if (n->nredir.redirect)
+			status = eval_compound_redirection(n, flags, &(struct compound_redirection){0});
+		else
 			status = evaltree(n->nredir.n, flags & EV_TESTED);
 	}
 	INTOFF;

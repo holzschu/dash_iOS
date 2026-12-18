@@ -26,12 +26,12 @@ Return to the repository root, copy the prerequisite's `Resources/commandDiction
 
 ```sh
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -isysroot "$simulator_sdk" -fobjc-arc -Wall -Wextra -Wno-unused-parameter -F .build/probe/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/pipelines.m -o .build/probe/pipelines
-for scenario in group compound-stdin early-reader heredoc heredoc-512 heredoc-513 subshell-next subshell-status subshell-exec-stdin substitution-exec-stdin compound-exec-stdin compound-dup-stdin compound-dup-closed exec-stdin-file exec-stdin-pipe closed-stdout wasm-producer-eof wasm-producer-fails wasm-consumer-skips pipeline-environment pipeline-error-unwind pipeline-error-next pipeline-error-missing pipeline-error-middle pipeline-error-both pipeline-error-input-redirect command-consumer unset-semantics unset-environment; do
+for scenario in group compound-stdin early-reader heredoc heredoc-512 heredoc-513 subshell-next subshell-status subshell-output subshell-output-exit subshell-exec-stdin substitution-exec-stdin compound-exec-stdin compound-dup-stdin compound-dup-closed exec-stdin-file exec-stdin-pipe closed-stdout wasm-producer-eof wasm-producer-fails wasm-consumer-skips pipeline-environment pipeline-error-unwind pipeline-error-next pipeline-error-missing pipeline-error-middle pipeline-error-both pipeline-error-input-redirect command-consumer unset-semantics unset-environment; do
     xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/probe/pipelines" "$PWD/.build/dash/src/dash" "$scenario"
 done
 ```
 
-With an ios_system framework exporting `ios_exchangeChildStreams`, repeat the loop for `nested-case`. The middle stage expands a command substitution before choosing a reader. Only the producer's line should reach the final reader.
+With an ios_system framework exporting `ios_exchangeChildStreams`, also run `nested-case` and `pipeline-dup-stdin`. The middle stage expands a command substitution before choosing a reader. Only the producer's line should reach the final reader.
 
 `subshell-exec-stdin` binds distinct files with `exec` in the caller and an inline subshell. It expects `inner` followed by `outer`, each on its own line. `closed-stdout` expects `printf hidden >&-` to return 1, emit no caller output, and leave the next commands able to write. Both cases check the final Dash status, exact caller stdout and open descriptor counts.
 
@@ -40,6 +40,8 @@ With an ios_system framework exporting `ios_exchangeChildStreams`, repeat the lo
 `exec-stdin-file` and `exec-stdin-pipe` run the native `first-line` command twice in sequence after `exec` binds stdin. The fixture uses `getline`. The inputs are a regular file and a short pipe-backed heredoc. Both cases require `one` and `two` with newlines, status 0 and unchanged descriptor counts.
 
 `compound-dup-stdin` checks that `3<&0` binds persistent stdin and then honors an input redirect earlier in the same list. `compound-dup-closed` checks that a nested alias from closed stdout fails with status 2 and a bad-descriptor diagnostic, leaving caller stdout empty. Both check descriptor counts.
+
+`pipeline-dup-stdin` uses `3<&0 <&3` on a native consumer, then reads caller stdin. It expects the producer line and the caller line in order, and requires the optional `ios_exchangeChildStreams` export. `subshell-output` checks that two writes inside a redirected subshell both reach its file and the next write reaches caller stdout. `subshell-output-exit` also requires the subshell to preserve an explicit exit status of 7. These cases check status and descriptor counts.
 
 `pipeline-error-missing` requires a diagnostic and status 127 from a missing reader, then runs another pipeline in the same shell. `pipeline-error-middle` requires the final reader to see EOF and return 1 even when the producer succeeds. `pipeline-error-both` requires status 127 from a missing reader even when the producer rejects an invalid export. All three check open descriptors and foreground restoration.
 
