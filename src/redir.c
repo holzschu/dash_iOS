@@ -57,6 +57,7 @@
 #include "error.h"
 #if TARGET_OS_IPHONE
 #include <pthread.h>
+#include <sys/event.h>
 #include "ios_error.h"
 #endif
 
@@ -198,7 +199,7 @@ redirect(union node *redir, int flags)
 {
 #if TARGET_OS_IPHONE
 	struct redirtab *save = flags & REDIR_PUSH ? redirlist : NULL;
-	struct pending_redirs pending = { .fd = { CLOSED, CLOSED, CLOSED } };
+	struct pending_redirs pending = { .fd = { INHERITED, INHERITED, INHERITED } };
 	struct jmploc frame;
 	struct jmploc *saved_handler = handler;
 	int streams[3];
@@ -250,8 +251,21 @@ redirect(union node *redir, int flags)
 		if (fd < 3)
 			streams[fd] = newfd;
 	}
+	/* ios_system needs a valid FILE for each standard stream. A Darwin
+	 * kqueue descriptor rejects ordinary reads and writes, so a close
+	 * travels through the usual stream handoff without closing the
+	 * caller's descriptor. Materialize only the final close for a slot. */
 	for (int fd = 0; fd < 3; fd++) {
-		if (pending.fd[fd] < 0)
+		if (pending.fd[fd] == CLOSED) {
+			int closed = kqueue();
+
+			if (closed < 0)
+				sh_error("%d: %s", fd, strerror(errno));
+			pending.fd[fd] = prepare_child_fd(fd, closed);
+		}
+	}
+	for (int fd = 0; fd < 3; fd++) {
+		if (pending.fd[fd] == INHERITED)
 			continue;
 		if (ios_dup2(pending.fd[fd], fd) < 0)
 			sh_error("%d: %s", fd, strerror(errno));
@@ -758,22 +772,37 @@ void unwindredir(struct redirtab *stop)
 }
 
 
+static void
+push_redir_frame(void)
+{
+	struct redirtab *frame = ckmalloc(sizeof *frame);
+
+	frame->next = redirlist;
+	for (int i = 0; i < 10; i++)
+		frame->renamed[i] = EMPTY;
+	redirlist = frame;
+}
+
 struct redirtab *pushredir(union node *redir)
 {
-	struct redirtab *sv;
-	struct redirtab *q;
-	int i;
+	struct redirtab *stop = redirlist;
 
-	q = redirlist;
-	if (!redir)
-		goto out;
-
-	sv = ckmalloc(sizeof (struct redirtab));
-	sv->next = q;
-	redirlist = sv;
-	for (i = 0; i < 10; i++)
-		sv->renamed[i] = EMPTY;
-
-out:
-	return q;
+	if (redir)
+		push_redir_frame();
+	return stop;
 }
+
+#if TARGET_OS_IPHONE
+void
+pushsubshellredir(void)
+{
+	push_redir_frame();
+	/* exec can discard its own undo frame. Hold independent copies of
+	 * the caller's descriptors for the lifetime of the inline subshell. */
+	for (int fd = 0; fd < 10; fd++) {
+		int original = shell_fds[fd];
+
+		redirlist->renamed[fd] = original < 0 ? original : copy_redir_fd(fd, original);
+	}
+}
+#endif

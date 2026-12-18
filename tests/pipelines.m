@@ -132,7 +132,16 @@ int main(int argc, char **argv) {
         char hereScript[640], hereExpected[544];
         int expectedStatus = 0;
         bool inputRedirectError = !strcmp(argv[2], "pipeline-error-input-redirect");
-        if (!strcmp(argv[2], "group")) {
+        bool descriptorCase = !strcmp(argv[2], "subshell-exec-stdin") || !strcmp(argv[2], "closed-stdout");
+        if (!strcmp(argv[2], "subshell-exec-stdin")) {
+            script = "exec <\"$PATH/outer\" || exit 3; "
+                     "(exec <\"$PATH/inner\" || exit 4; read -r line && printf '%s\\n' \"$line\") || exit 5; "
+                     "read -r line && printf '%s\\n' \"$line\"";
+            expected = "inner\nouter\n";
+        } else if (!strcmp(argv[2], "closed-stdout")) {
+            script = "printf hidden >&-; printf 'status=%s\\n' \"$?\"; printf 'visible\\n'";
+            expected = "status=1\nvisible\n";
+        } else if (!strcmp(argv[2], "group")) {
             script = "{ printf 'one\\n'; printf 'two\\n'; } | first-line";
             expected = "one\n";
         } else if (!strcmp(argv[2], "compound-stdin")) {
@@ -226,6 +235,14 @@ int main(int argc, char **argv) {
         snprintf(markerPath, sizeof(markerPath), "%s/envprobe", markerDirectory);
         marker = fopen(markerPath, "w");
         if (!marker || fclose(marker) || chmod(markerPath, 0755)) return 2;
+        char outerPath[PATH_MAX], innerPath[PATH_MAX];
+        if (!strcmp(argv[2], "subshell-exec-stdin")) {
+            snprintf(outerPath, sizeof outerPath, "%s/outer", markerDirectory);
+            snprintf(innerPath, sizeof innerPath, "%s/inner", markerDirectory);
+            FILE *outer = fopen(outerPath, "w"), *inner = fopen(innerPath, "w");
+            if (!outer || !inner || fputs("outer\n", outer) == EOF ||
+                fputs("inner\n", inner) == EOF || fclose(outer) || fclose(inner)) return 2;
+        }
         ios_setenv("PATH", markerDirectory, 1);
         FILE *input = tmpfile(), *output = tmpfile(), *error = tmpfile();
         if (!input || !output || !error) return 2;
@@ -256,6 +273,11 @@ int main(int argc, char **argv) {
         char actual[sizeof hereExpected] = {0};
         size_t length = fread(actual, 1, sizeof(actual) - 1, output);
         BOOL passed = length == strlen(expected) && !strcmp(actual, expected) && status == expectedStatus && foregroundPID == 0;
+        if (descriptorCase) {
+            dprintf(STDERR_FILENO, "Descriptor regression output: [%s], descriptors=%d/%d\n",
+                    actual, descriptorsBefore, descriptorsAfter);
+            passed = passed && descriptorsBefore == descriptorsAfter;
+        }
         if (!strcmp(argv[2], "command-consumer") || !strncmp(argv[2], "pipeline-error-", 15)) {
             dprintf(2,"pipeline descriptors before=%d after=%d %s\n",descriptorsBefore,descriptorsAfter,descriptorsBefore==descriptorsAfter?"PASS":"FAIL");
             passed=passed&&descriptorsBefore==descriptorsAfter;
@@ -292,6 +314,10 @@ int main(int argc, char **argv) {
         unlink(markerPath);
         snprintf(markerPath, sizeof(markerPath), "%s/first-line", markerDirectory);
         unlink(markerPath);
+        if (!strcmp(argv[2], "subshell-exec-stdin")) {
+            unlink(outerPath);
+            unlink(innerPath);
+        }
         rmdir(markerDirectory);
         return passed ? 0 : 1;
     }

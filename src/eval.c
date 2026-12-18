@@ -758,7 +758,7 @@ evalsubshell(union node *n, int flags)
 	char **params;
 	struct parsefile *file_stop = parsefile;
 	struct localvar_list *localvar_stop = pushlocalvars(0);
-	struct redirtab *redir_stop = pushredir(n->nredir.redirect);
+	struct redirtab *redir_stop = pushredir(NULL);
 	int savesavestatus = savestatus;
 	int saveevalskip = evalskip;
 	int saveloopnest = loopnest;
@@ -780,6 +780,7 @@ evalsubshell(union node *n, int flags)
 	} else {
 		handler = &jmploc;
 		pushsubshellvars();
+		pushsubshellredir();
 		loopnest = 0;
 		status = redirectsafe(n->nredir.redirect, REDIR_PUSH);
 		if (!status)
@@ -1657,6 +1658,11 @@ evalbltin(const struct builtincmd *cmd, int argc, char **argv, int flags)
 #endif
 		status = (*cmd->builtin)(argc, argv);
 #if TARGET_OS_IPHONE
+		/* Observe write errors while the builtin's stdout is still active. */
+		if (fflush(thread_stdout) == EOF || ferror(thread_stdout)) {
+			out1->flags |= OUTPUT_ERR;
+			clearerr(thread_stdout);
+		}
 		restore_command_streams(old_stdin, old_stdout, old_stderr,
 				borrowed_stdin, borrowed_stdout, borrowed_stderr);
 		old_stdin = old_stdout = old_stderr = NULL;
