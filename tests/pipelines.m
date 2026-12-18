@@ -155,6 +155,7 @@ int main(int argc, char **argv) {
         bool directExecZero = !strcmp(argv[2], "direct-exec-zero");
         bool directExecSeven = !strcmp(argv[2], "direct-exec-seven");
         bool execProducerRedirect = !strcmp(argv[2], "pipeline-exec-producer-redirect");
+        bool execStageParametersError = !strcmp(argv[2], "pipeline-exec-stage-parameters-error");
         bool execCompoundRedirect = !strcmp(argv[2], "pipeline-exec-compound-redirect");
         bool execCompoundMiddle = !strcmp(argv[2], "pipeline-exec-compound-middle-redirect");
         bool execCompoundFinal = !strcmp(argv[2], "pipeline-exec-compound-final-redirect");
@@ -196,6 +197,17 @@ int main(int argc, char **argv) {
             script = "printf x | exec </dev/null; status=$?; "
                      "read -r line && printf '%s:%s:tail\\n' \"$status\" \"$line\"";
             expected = "0:caller input:tail\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-compound-reader")) {
+            script = "printf x | { exec first-line seven; printf unreachable; }; printf ':%s:tail\\n' \"$?\"";
+            expected = "x:7:tail\n";
+        } else if (!strcmp(argv[2], "pipeline-exec-stage-parameters")) {
+            script = "set -- caller second; { shift; printf '%s:' \"$1\"; set -- stage; printf '%s' \"$1\"; } "
+                     "| first-line; printf ':%s:%s:%s\\n' \"$?\" \"$1\" \"$2\"";
+            expected = "second:stage:0:caller:second\n";
+        } else if (execStageParametersError) {
+            script = "set -- caller second; { shift; set -- stage; exec first-line <\"$PATH/missing-redirect\"; "
+                     "printf unreachable; } | first-line; printf '%s:%s:%s\\n' \"$?\" \"$1\" \"$2\"";
+            expected = "1:caller:second\n";
         } else if (execConsumerRedirect) {
             script = "printf x | exec first-line 7<&0 <\"$PATH/missing-redirect\"; printf '%s:tail\\n' \"$?\"; "
                      "if { read -r line <&7; } 2>/dev/null; then exit 4; else [ \"$?\" -eq 2 ]; fi";
@@ -462,7 +474,7 @@ int main(int argc, char **argv) {
             passed = passed && (substituteError ? strstr(diagnostic, "1bad") != NULL : diagnosticLength == 0);
         }
         if (execProducerRedirect || execConsumerRedirect || execMiddleRedirect || execDirectRedirect ||
-            execCompoundRedirect || execCompoundMiddle || execCompoundFinal || execProducerMissing || execConsumerMissing) {
+            execCompoundRedirect || execCompoundMiddle || execCompoundFinal || execStageParametersError || execProducerMissing || execConsumerMissing) {
             rewind(error);
             char diagnostic[PATH_MAX + 128] = {0};
             fread(diagnostic, 1, sizeof diagnostic - 1, error);

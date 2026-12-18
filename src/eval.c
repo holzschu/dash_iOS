@@ -72,6 +72,7 @@
 extern int ashell_register_owned_streams(FILE *, FILE *, FILE *, void **);
 extern void ashell_unregister_owned_streams(void **);
 #define EV_NOFORK 4 /* don't wait after starting a command -- required for pipes */
+#define EV_PIPE_EXEC 8 /* an exec can replace this deferred pipeline stage */
 #include <fcntl.h>
 #include "cd.h"
 #define EXPIPE 5 /* End only the inline producer after its pipe loses the reader. */
@@ -147,6 +148,14 @@ STATIC const struct builtincmd bltin = {
 };
 
 
+#if !TARGET_OS_IPHONE
+#define EV_PIPE_EXEC 0
+#endif
+
+/* Flags inherited by evaluation in the same shell context. */
+#define EV_CONTEXT (EV_TESTED | EV_PIPE_EXEC)
+
+
 /*
  * Called to reset things after an exception.
  */
@@ -191,7 +200,7 @@ static int evalcmd(int argc, char **argv, int flags)
                         STPUTC('\0', concat);
                         p = grabstackstr(concat);
                 }
-                return evalstring(p, flags & EV_TESTED);
+                return evalstring(p, flags & EV_CONTEXT);
         }
         return 0;
 }
@@ -513,7 +522,7 @@ evaltree(union node *n, int flags)
 		break;
 #endif
 	case NNOT:
-		status = !evaltree(n->nnot.com, EV_TESTED);
+		status = !evaltree(n->nnot.com, EV_TESTED | (flags & EV_PIPE_EXEC));
 		goto setstatus;
 	case NREDIR:
 		errlinno = lineno = n->nredir.linno;
@@ -563,7 +572,7 @@ checkexit:
 #endif
 		isor = n->type - NAND;
 		status = evaltree(n->nbinary.ch1,
-				  (flags | ((isor >> 1) - 1)) & EV_TESTED);
+				  (flags | ((isor >> 1) - 1)) & EV_CONTEXT);
 		if ((!status) == isor || evalskip)
 			break;
 		n = n->nbinary.ch2;
@@ -578,7 +587,7 @@ calleval:
 		status = evalfn(n, flags);
 		goto setstatus;
 	case NIF:
-		status = evaltree(n->nif.test, EV_TESTED);
+		status = evaltree(n->nif.test, EV_TESTED | (flags & EV_PIPE_EXEC));
 		if (evalskip)
 			break;
 		if (!status) {
@@ -657,11 +666,11 @@ evalloop(union node *n, int flags)
 
 	loopnest++;
 	status = 0;
-	flags &= EV_TESTED;
+	flags &= EV_CONTEXT;
 	do {
 		int i;
 
-		i = evaltree(n->nbinary.ch1, EV_TESTED);
+		i = evaltree(n->nbinary.ch1, EV_TESTED | (flags & EV_PIPE_EXEC));
 		skip = skiploop();
 		if (skip == SKIPFUNC)
 			status = i;
@@ -701,7 +710,7 @@ evalfor(union node *n, int flags)
 
 	status = 0;
 	loopnest++;
-	flags &= EV_TESTED;
+	flags &= EV_CONTEXT;
 	for (sp = arglist.list ; sp ; sp = sp->next) {
 		setvar(n->nfor.var, sp->text, 0);
 		status = evaltree(n->nfor.body, flags);
@@ -750,6 +759,22 @@ out:
 
 
 
+#if TARGET_OS_IPHONE
+static struct shparam
+copy_shell_params(void)
+{
+	struct shparam params = shellparam;
+
+	/* shift edits the vector and may free its strings if it owns them. */
+	params.p = stalloc((params.nparam + 1) * sizeof *params.p);
+	for (int i = 0; i < params.nparam; i++)
+		params.p[i] = shellparam.p[i];
+	params.p[params.nparam] = NULL;
+	params.malloc = 0;
+	return params;
+}
+#endif
+
 /*
  * Kick off a subshell to evaluate a tree.
  */
@@ -772,7 +797,6 @@ evalsubshell(union node *n, int flags)
 	struct jmploc *savehandler = handler;
 	struct stackmark smark;
 	struct shparam saveparam = shellparam;
-	char **params;
 	struct parsefile *file_stop = parsefile;
 	struct localvar_list *localvar_stop = pushlocalvars(0);
 	struct redirtab *redir_stop = pushredir(NULL);
@@ -784,13 +808,7 @@ evalsubshell(union node *n, int flags)
 
 	SAVEINT(saveint);
 	setstackmark(&smark);
-	/* shift edits the vector in place and set may free an owned vector. */
-	params = stalloc((saveparam.nparam + 1) * sizeof *params);
-	for (int i = 0; i < saveparam.nparam; i++)
-		params[i] = saveparam.p[i];
-	params[saveparam.nparam] = NULL;
-	shellparam.malloc = 0;
-	shellparam.p = params;
+	shellparam = copy_shell_params();
 	pushdir();
 	if ((e = setjmp(jmploc.loc))) {
 		status = exception == EXEXIT && savestatus >= 0 ? savestatus : exitstatus;
@@ -902,6 +920,7 @@ eval_pipeline_stage(union node *command, int flags, struct pipeline_producer *pr
 	struct jmploc frame;
 	struct jmploc *saved_handler = handler;
 	struct stackmark smark;
+	struct shparam saveparam = shellparam;
 	struct parsefile *file_stop = parsefile;
 	struct localvar_list *localvar_stop = pushlocalvars(0);
 	struct redirtab *redir_stop = pushredir(NULL);
@@ -920,7 +939,9 @@ eval_pipeline_stage(union node *command, int flags, struct pipeline_producer *pr
 		handler = &frame;
 		if (isolate) {
 			INTOFF;
+			struct shparam params = copy_shell_params();
 			pushdir();
+			shellparam = params;
 			directory_scope = 1;
 			INTON;
 			pushsubshellvars();
@@ -935,8 +956,11 @@ eval_pipeline_stage(union node *command, int flags, struct pipeline_producer *pr
 	unwindredir(redir_stop);
 	unwindfiles(file_stop);
 	unwindlocalvars(localvar_stop);
-	if (directory_scope)
+	if (directory_scope) {
+		freeparam(&shellparam);
+		shellparam = saveparam;
 		direrr = popdir();
+	}
 	popstackmark(&smark);
 	evalskip = saveevalskip;
 	loopnest = saveloopnest;
@@ -971,7 +995,7 @@ eval_pipeline_producer(struct nodelist **commands, int flags)
 	if (!owned)
 		ios_activateChildStreams(&producer.input, &producer.output, &producer.error);
 	pipeline_stdout = producer.output ? thread_stdout : NULL;
-	eval_pipeline_stage(command, flags & ~EV_NOFORK, &producer, !owned);
+	eval_pipeline_stage(command, flags & ~(EV_NOFORK | EV_PIPE_EXEC), &producer, !owned);
 }
 #endif
 
@@ -1107,7 +1131,7 @@ evalpipe(union node *n, int flags)
 			// Create stdin for the command:
 			ios_dup2(pip[0], STDIN_FILENO); // sets child_stdin
 			/* The pipeline's final status controls errexit. */
-			int result = eval_pipeline_stage(lplist[j]->n, flags | EV_NOFORK | EV_TESTED, NULL, 1);
+			int result = eval_pipeline_stage(lplist[j]->n, flags | EV_NOFORK | EV_TESTED | EV_PIPE_EXEC, NULL, 1);
 			if (j == pipelen - 1 && job.pid < 0)
 				last_status = result;
 			discard_pipeline_streams();
@@ -1444,7 +1468,7 @@ evalcommand(union node *cmd, int flags)
 	}
 
 #if TARGET_OS_IPHONE
-	pipeline_exec = (flags & EV_NOFORK) && execcmd && argc > 1;
+	pipeline_exec = (flags & EV_PIPE_EXEC) && execcmd && argc > 1;
 	if (pipeline_exec) {
 		vlocal = 1;
 		execcmd = 0;
@@ -1626,7 +1650,7 @@ bail:
 			 * producer. The enclosing pipeline owns the wait and status. */
 			pipeline_exec_command(argv + 1, environment());
 			exitstatus = 0;
-			break;
+			exraise(EXEND);
 		}
 #endif
 		if (evalbltin(cmdentry.u.cmd, argc, argv, flags) &&
@@ -1787,7 +1811,7 @@ evalfun(struct funcnode *func, int argc, char **argv, int flags)
 	shellparam.p = argv + 1;
 	shellparam.opt_ind = 1;
 	shellparam.optoff = -1;
-	evaltree(func->n.ndefun.body, flags & EV_TESTED);
+	evaltree(func->n.ndefun.body, flags & EV_CONTEXT);
 funcdone:
 	INTOFF;
 	loopnest = saveloopnest;
